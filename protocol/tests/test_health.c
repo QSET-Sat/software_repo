@@ -233,6 +233,63 @@ static void test_heartbeat_received_rejects_bad_input(void)
     assert(qset_health_get_peer(&health, QSET_CAN_NODE_ADCS, 0) == QSET_HEALTH_NULL_POINTER);
 }
 
+static void test_every_subsystem_monitors_the_obc(void)
+{
+    uint8_t local;
+
+    for (local = QSET_CAN_NODE_ADCS; local <= QSET_CAN_NODE_MPPT; local++) {
+        qset_health_t health = {0};
+        qset_health_peer_t peer;
+        bool monitored;
+        uint8_t node;
+
+        assert(qset_health_init(&health, local, 0u) == QSET_HEALTH_OK);
+
+        /* The OBC is monitored and not heard from yet. */
+        monitored = false;
+        assert(qset_health_is_monitored(&health, OBC, &monitored) == QSET_HEALTH_OK);
+        assert(monitored);
+        assert(qset_health_get_peer(&health, OBC, &peer) == QSET_HEALTH_OK);
+        assert(peer.monitored && !peer.heard);
+
+        /* No subsystem, including this one, is monitored. */
+        for (node = QSET_CAN_NODE_ADCS; node <= QSET_CAN_NODE_MPPT; node++) {
+            monitored = true;
+            assert(qset_health_is_monitored(&health, node, &monitored) == QSET_HEALTH_OK);
+            assert(!monitored);
+            assert(qset_health_get_peer(&health, node, &peer) == QSET_HEALTH_INVALID_ARGUMENT);
+        }
+    }
+}
+
+static void test_subsystem_records_only_obc_heartbeats(void)
+{
+    qset_health_t health = {0};
+    qset_health_peer_t peer;
+
+    assert(qset_health_init(&health, QSET_CAN_NODE_ADCS, 0u) == QSET_HEALTH_OK);
+
+    assert(qset_health_heartbeat_received(&health, OBC, QSET_CAN_NODE_STATE_NOMINAL, 250u) ==
+           QSET_HEALTH_OK);
+    assert(qset_health_get_peer(&health, OBC, &peer) == QSET_HEALTH_OK);
+    assert(peer.heard);
+    assert(peer.last_state == QSET_CAN_NODE_STATE_NOMINAL);
+    assert(peer.last_heard_ms == 250u);
+
+    /* Heartbeats from other subsystems and from itself are ignored. */
+    assert(qset_health_heartbeat_received(&health, QSET_CAN_NODE_COMMS,
+                                          QSET_CAN_NODE_STATE_SAFE, 300u) == QSET_HEALTH_OK);
+    assert(qset_health_heartbeat_received(&health, QSET_CAN_NODE_ADCS,
+                                          QSET_CAN_NODE_STATE_SAFE, 300u) == QSET_HEALTH_OK);
+    assert(qset_health_get_peer(&health, QSET_CAN_NODE_COMMS, &peer) ==
+           QSET_HEALTH_INVALID_ARGUMENT);
+
+    /* The OBC record is unaffected by them. */
+    assert(qset_health_get_peer(&health, OBC, &peer) == QSET_HEALTH_OK);
+    assert(peer.last_state == QSET_CAN_NODE_STATE_NOMINAL);
+    assert(peer.last_heard_ms == 250u);
+}
+
 static void test_time_must_not_go_backwards(void)
 {
     qset_health_t health = {0};
@@ -259,6 +316,8 @@ int main(void)
     test_obc_monitors_every_subsystem();
     test_obc_records_subsystem_heartbeats();
     test_heartbeat_received_rejects_bad_input();
+    test_every_subsystem_monitors_the_obc();
+    test_subsystem_records_only_obc_heartbeats();
     puts("Portable C health manager: passed");
     return 0;
 }

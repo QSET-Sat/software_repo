@@ -56,7 +56,8 @@ typedef struct {
 /* Initializes a zeroed handle for local_node at now_ms, normally right after
  * successful CAN initialization. The node starts in Starting and the first
  * heartbeat is due immediately. When local_node is the OBC, every other
- * registered node (every subsystem) is monitored. INVALID_ARGUMENT for an
+ * registered node (every subsystem) is monitored; any other local_node
+ * monitors only the OBC. INVALID_ARGUMENT for an
  * unregistered local_node; INVALID_STATE if already initialized. */
 qset_health_result_t qset_health_init(qset_health_t *health,
                                       uint8_t local_node,

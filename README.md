@@ -26,8 +26,9 @@ sensor message is not a QSET production message.
   injection for host tests.
 - A portable C health manager schedules this node's heartbeat once per
   second, starting in the Starting state, from an injected monotonic
-  millisecond clock, with no RTOS or hardware calls. On the OBC it monitors
-  every subsystem and records each one's latest heartbeat.
+  millisecond clock, with no RTOS or hardware calls. The OBC monitors every
+  subsystem and every subsystem monitors the OBC, recording each monitored
+  node's latest heartbeat.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).

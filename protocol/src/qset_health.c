@@ -36,11 +36,14 @@ qset_health_result_t qset_health_init(qset_health_t *health,
         return QSET_HEALTH_INVALID_ARGUMENT;
     }
 
-    /* The OBC monitors every subsystem. */
+    /* The OBC monitors every subsystem; every subsystem monitors the OBC.
+     * Subsystems do not monitor one another. */
     if (local_node == (uint8_t)QSET_CAN_NODE_OBC) {
         for (node = (uint8_t)QSET_CAN_NODE_OBC; node <= (uint8_t)QSET_CAN_NODE_MPPT; node++) {
             health->peers[node].monitored = node != local_node;
         }
+    } else {
+        health->peers[QSET_CAN_NODE_OBC].monitored = true;
     }
 
     health->local_node = local_node;
