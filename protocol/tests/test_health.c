@@ -1322,6 +1322,82 @@ static void test_count_argument_checks(void)
     assert(count_of(&health) == 0u);
 }
 
+/* ---- Uptime ---- */
+
+static uint32_t uptime_at(const qset_health_t *health, uint64_t now_ms)
+{
+    uint32_t uptime_s;
+    assert(qset_health_get_uptime(health, now_ms, &uptime_s) == QSET_HEALTH_OK);
+    return uptime_s;
+}
+
+static void test_uptime_whole_seconds_since_reset(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(uptime_at(&health, 0u) == 0u);
+    assert(uptime_at(&health, 999u) == 0u);
+    assert(uptime_at(&health, 1000u) == 1u);
+    assert(uptime_at(&health, 1999u) == 1u);
+    assert(uptime_at(&health, 2000u) == 2u);
+    assert(uptime_at(&health, 86400000u) == 86400u);
+}
+
+static void test_uptime_counts_from_reset_not_init(void)
+{
+    qset_health_t health = {0};
+
+    /* The health manager starts 4.5 s after reset. */
+    assert(qset_health_init(&health, OBC, 4500u) == QSET_HEALTH_OK);
+    assert(uptime_at(&health, 4500u) == 4u);
+    assert(uptime_at(&health, 5000u) == 5u);
+}
+
+static void test_uptime_is_monotonic_and_wraps(void)
+{
+    qset_health_t health = {0};
+    const uint64_t wrap_ms = (uint64_t)UINT32_MAX * 1000u + 1000u;  /* 2^32 s */
+    uint64_t now;
+    uint32_t previous = 0u;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* Never decreases while time advances. */
+    for (now = 0u; now <= 10000u; now += 7u) {
+        uint32_t uptime_s = uptime_at(&health, now);
+        assert(uptime_s >= previous);
+        previous = uptime_s;
+    }
+
+    /* Wraps naturally at 2^32 seconds. */
+    assert(uptime_at(&health, wrap_ms - 1u) == UINT32_MAX);
+    assert(uptime_at(&health, wrap_ms) == 0u);
+    assert(uptime_at(&health, wrap_ms + 5999u) == 5u);
+    assert(uptime_at(&health, UINT64_MAX) == (uint32_t)(UINT64_MAX / 1000u));
+}
+
+static void test_uptime_argument_checks(void)
+{
+    qset_health_t health = {0};
+    uint32_t uptime_s = 77u;
+
+    assert(qset_health_get_uptime(0, 0u, &uptime_s) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_get_uptime(&health, 0u, &uptime_s) == QSET_HEALTH_INVALID_STATE);
+    assert(uptime_s == 77u);
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_get_uptime(&health, 0u, 0) == QSET_HEALTH_NULL_POINTER);
+
+    /* A time before the latest call is rejected and the output untouched. */
+    tick(&health, 3000u);
+    assert(qset_health_get_uptime(&health, 2999u, &uptime_s) == QSET_HEALTH_INVALID_ARGUMENT);
+    assert(uptime_s == 77u);
+    assert(uptime_at(&health, 3000u) == 3u);
+    /* Reading uptime does not move the clock: an earlier valid time still
+     * works for other calls. */
+    assert(uptime_at(&health, 9000u) == 9u);
+    tick(&health, 3500u);
+}
+
 int main(void)
 {
     test_init_and_argument_checks();
@@ -1379,6 +1455,10 @@ int main(void)
     test_missing_nodes_are_counted();
     test_subsystem_counts_missing_obc();
     test_count_argument_checks();
+    test_uptime_whole_seconds_since_reset();
+    test_uptime_counts_from_reset_not_init();
+    test_uptime_is_monotonic_and_wraps();
+    test_uptime_argument_checks();
     puts("Portable C health manager: passed");
     return 0;
 }

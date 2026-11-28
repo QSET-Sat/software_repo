@@ -486,3 +486,21 @@ qset_health_result_t qset_health_get_active_fault_count(const qset_health_t *hea
     *out_count = health->active_fault_count;
     return QSET_HEALTH_OK;
 }
+
+qset_health_result_t qset_health_get_uptime(const qset_health_t *health,
+                                            uint64_t now_ms,
+                                            uint32_t *out_uptime_s)
+{
+    if (health == 0 || out_uptime_s == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    if (now_ms < health->last_now_ms) {
+        return QSET_HEALTH_INVALID_ARGUMENT;
+    }
+    /* Truncation to 32 bits is the specified wrap modulo 2^32. */
+    *out_uptime_s = (uint32_t)(now_ms / 1000u);
+    return QSET_HEALTH_OK;
+}

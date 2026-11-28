@@ -35,7 +35,8 @@ sensor message is not a QSET production message.
   deterministic rule; subsystem Safe actions run through a callback. The
   active-fault count is distinct active faults and missing nodes, keeps a
   cleared fault for a provisional five-second stability interval, and
-  saturates at 254.
+  saturates at 254. Uptime is whole monotonic seconds since reset, wrapping
+  modulo 2^32.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).

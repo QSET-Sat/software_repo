@@ -154,6 +154,16 @@ qset_health_result_t qset_health_init(qset_health_t *health,
  * Returns Starting for a null pointer. */
 qset_can_node_state_t qset_health_next_state(const qset_health_transition_inputs_t *inputs);
 
+/* Uptime for node-status telemetry: whole seconds since processor/application
+ * reset, from the same monotonic millisecond clock passed to every call. It
+ * counts from reset, not from init, and wraps modulo 2^32 with no invalid
+ * value. Wall-clock changes cannot affect it. INVALID_ARGUMENT if now_ms is
+ * earlier than a previous call; INVALID_STATE before init. Does not change
+ * the handle. */
+qset_health_result_t qset_health_get_uptime(const qset_health_t *health,
+                                            uint64_t now_ms,
+                                            uint32_t *out_uptime_s);
+
 /* Current node state. INVALID_STATE before init. */
 qset_health_result_t qset_health_get_state(const qset_health_t *health,
                                            qset_can_node_state_t *out_state);
