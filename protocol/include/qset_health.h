@@ -12,6 +12,10 @@
  * either one; other code reports events (faults, heartbeats, ...) through
  * these calls and reads the results back.
  *
+ * Watchdog: this module never touches watchdog hardware. It only answers
+ * whether the watchdog may be serviced (qset_health_watchdog_may_service);
+ * platform code does the servicing.
+ *
  * One health-manager task owns the handle; callers serialize all access.
  * Reports from other tasks are forwarded to the health task, for example
  * through a queue, or wrapped in the caller's own lock. */
@@ -38,6 +42,11 @@ extern "C" {
 /* Capacity of the active-fault registry. Override at build time. */
 #ifndef QSET_HEALTH_MAX_FAULTS
 #define QSET_HEALTH_MAX_FAULTS 32u
+#endif
+
+/* Capacity of the task-liveness table. Override at build time. */
+#ifndef QSET_HEALTH_MAX_TASKS
+#define QSET_HEALTH_MAX_TASKS 8u
 #endif
 
 /* A cleared fault stays counted until it has been clear this long.
@@ -83,6 +92,20 @@ typedef struct {
     uint16_t id;
     uint64_t clear_since_ms;
 } qset_health_fault_slot_t;
+
+/* One registered task. */
+typedef struct {
+    bool in_use;
+    /* Critical tasks gate the watchdog. */
+    bool critical;
+    /* Overdue at the last tick; counted as an active fault. */
+    bool stalled;
+    /* Checking in again after a stall, still counted until stable. */
+    bool clearing;
+    uint32_t timeout_ms;
+    uint64_t last_checkin_ms;
+    uint64_t clear_since_ms;
+} qset_health_task_slot_t;
 
 /* Inputs to the pure state-transition rule, qset_health_next_state. */
 typedef struct {
@@ -131,6 +154,7 @@ typedef struct {
     void *safe_context;
     qset_health_peer_t peers[QSET_HEALTH_PEER_SLOTS];
     qset_health_fault_slot_t faults[QSET_HEALTH_MAX_FAULTS];
+    qset_health_task_slot_t tasks[QSET_HEALTH_MAX_TASKS];
     /* Raises refused because the registry was full; saturates. */
     uint32_t fault_registry_full;
 } qset_health_t;
@@ -220,13 +244,15 @@ qset_health_result_t qset_health_set_safe_entry(qset_health_t *health,
                                                 void *context);
 
 /* Evaluates, at now_ms and in this order: missing and recovered monitored
- * nodes, cleared faults that have become stable, the active-fault count, and
- * the node state. Call periodically from the health task, well inside the
+ * nodes, stalled and recovered tasks, cleared faults that have become stable,
+ * the active-fault count, and the node state. Call periodically from the health task, well inside the
  * heartbeat period. Reports take effect on the count and state only here.
  *
  * Active-fault count: the number of distinct currently active faults, not
  * occurrences. Each registry fault counts once however often it is raised,
- * and each missing monitored node counts once. A cleared fault leaves the
+ * each missing monitored node counts once, and each stalled task counts once.
+ * A task that checks in again after a stall leaves the count once it has
+ * kept checking in for QSET_HEALTH_FAULT_CLEAR_STABILITY_MS. A cleared fault leaves the
  * count once it has been clear for QSET_HEALTH_FAULT_CLEAR_STABILITY_MS; a
  * missing node leaves it when it recovers (its stability requirement is the
  * recovery heartbeats). The count saturates at 254.
@@ -278,6 +304,35 @@ qset_health_result_t qset_health_clear_fault(qset_health_t *health,
 qset_health_result_t qset_health_is_fault_active(const qset_health_t *health,
                                                  uint16_t id,
                                                  bool *out_active);
+
+/* Registers a task that must check in at least every timeout_ms. Its first
+ * deadline counts from now_ms. Critical tasks gate the watchdog. A task more
+ * than timeout_ms late is stalled: at the next tick it is counted as an
+ * active fault, which makes Nominal Degraded. Writes the task's ID, used for
+ * check-ins. INVALID_ARGUMENT for a zero timeout or a time earlier than a
+ * previous call; FULL when QSET_HEALTH_MAX_TASKS are registered;
+ * INVALID_STATE before init. A rejected call changes nothing. */
+qset_health_result_t qset_health_register_task(qset_health_t *health,
+                                               uint32_t timeout_ms,
+                                               bool critical,
+                                               uint64_t now_ms,
+                                               uint8_t *out_task_id);
+
+/* Records that task_id is alive at now_ms. INVALID_ARGUMENT for an
+ * unregistered task_id or a time earlier than a previous call; INVALID_STATE
+ * before init. */
+qset_health_result_t qset_health_task_checkin(qset_health_t *health,
+                                              uint8_t task_id,
+                                              uint64_t now_ms);
+
+/* Whether the hardware watchdog may be serviced at now_ms: true only when
+ * every registered critical task has checked in within its timeout.
+ * Evaluated live at now_ms, not at the last tick, so a stalled critical task
+ * stops servicing at once and a check-in restores it at once. Noncritical
+ * tasks never block it. True when no critical task is registered. False for
+ * a null or uninitialized handle or a time earlier than a previous call.
+ * Does not change the handle. */
+bool qset_health_watchdog_may_service(const qset_health_t *health, uint64_t now_ms);
 
 /* Active-fault count as of the last tick, 0..254, for status telemetry.
  * INVALID_STATE before init. */

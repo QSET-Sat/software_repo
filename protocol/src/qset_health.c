@@ -203,6 +203,38 @@ static void evaluate_peers(qset_health_t *health, uint64_t now_ms)
     }
 }
 
+static bool task_overdue(const qset_health_task_slot_t *task, uint64_t now_ms)
+{
+    return now_ms - task->last_checkin_ms > task->timeout_ms;
+}
+
+/* Decides stalled and recovered tasks. */
+static void evaluate_tasks(qset_health_t *health, uint64_t now_ms)
+{
+    uint32_t i;
+
+    for (i = 0u; i < QSET_HEALTH_MAX_TASKS; i++) {
+        qset_health_task_slot_t *task = &health->tasks[i];
+
+        if (!task->in_use) {
+            continue;
+        }
+        if (task_overdue(task, now_ms)) {
+            /* A stall during recovery cancels it. */
+            task->stalled = true;
+            task->clearing = false;
+        } else if (task->stalled && !task->clearing) {
+            task->clearing = true;
+            task->clear_since_ms = task->last_checkin_ms;
+        }
+        if (task->clearing &&
+            now_ms - task->clear_since_ms >= QSET_HEALTH_FAULT_CLEAR_STABILITY_MS) {
+            task->stalled = false;
+            task->clearing = false;
+        }
+    }
+}
+
 /* Removes cleared faults that have stayed clear for the stability time. */
 static void retire_stable_faults(qset_health_t *health, uint64_t now_ms)
 {
@@ -233,6 +265,11 @@ static uint8_t count_active_faults(const qset_health_t *health)
     }
     for (node = (uint8_t)QSET_CAN_NODE_OBC; node <= (uint8_t)QSET_CAN_NODE_MPPT; node++) {
         if (health->peers[node].monitored && health->peers[node].missing) {
+            count++;
+        }
+    }
+    for (i = 0u; i < QSET_HEALTH_MAX_TASKS; i++) {
+        if (health->tasks[i].in_use && health->tasks[i].stalled) {
             count++;
         }
     }
@@ -290,6 +327,7 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
     }
 
     evaluate_peers(health, now_ms);
+    evaluate_tasks(health, now_ms);
     retire_stable_faults(health, now_ms);
     health->active_fault_count = count_active_faults(health);
 
@@ -503,4 +541,81 @@ qset_health_result_t qset_health_get_uptime(const qset_health_t *health,
     /* Truncation to 32 bits is the specified wrap modulo 2^32. */
     *out_uptime_s = (uint32_t)(now_ms / 1000u);
     return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_register_task(qset_health_t *health,
+                                               uint32_t timeout_ms,
+                                               bool critical,
+                                               uint64_t now_ms,
+                                               uint8_t *out_task_id)
+{
+    qset_health_result_t result;
+    uint32_t i;
+
+    if (health == 0 || out_task_id == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    if (timeout_ms == 0u || now_ms < health->last_now_ms) {
+        return QSET_HEALTH_INVALID_ARGUMENT;
+    }
+    for (i = 0u; i < QSET_HEALTH_MAX_TASKS && health->tasks[i].in_use; i++) {
+    }
+    if (i == QSET_HEALTH_MAX_TASKS) {
+        return QSET_HEALTH_FULL;
+    }
+    result = advance_time(health, now_ms);
+    if (result != QSET_HEALTH_OK) {
+        return result;
+    }
+
+    health->tasks[i] = (qset_health_task_slot_t){0};
+    health->tasks[i].in_use = true;
+    health->tasks[i].critical = critical;
+    health->tasks[i].timeout_ms = timeout_ms;
+    health->tasks[i].last_checkin_ms = now_ms;
+    *out_task_id = (uint8_t)i;
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_task_checkin(qset_health_t *health,
+                                              uint8_t task_id,
+                                              uint64_t now_ms)
+{
+    qset_health_result_t result;
+
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    if (task_id >= QSET_HEALTH_MAX_TASKS || !health->tasks[task_id].in_use) {
+        return QSET_HEALTH_INVALID_ARGUMENT;
+    }
+    result = advance_time(health, now_ms);
+    if (result != QSET_HEALTH_OK) {
+        return result;
+    }
+    health->tasks[task_id].last_checkin_ms = now_ms;
+    return QSET_HEALTH_OK;
+}
+
+bool qset_health_watchdog_may_service(const qset_health_t *health, uint64_t now_ms)
+{
+    uint32_t i;
+
+    if (health == 0 || !health->initialized || now_ms < health->last_now_ms) {
+        return false;
+    }
+    for (i = 0u; i < QSET_HEALTH_MAX_TASKS; i++) {
+        const qset_health_task_slot_t *task = &health->tasks[i];
+
+        if (task->in_use && task->critical && task_overdue(task, now_ms)) {
+            return false;
+        }
+    }
+    return true;
 }

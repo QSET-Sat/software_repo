@@ -1398,6 +1398,217 @@ static void test_uptime_argument_checks(void)
     tick(&health, 3500u);
 }
 
+/* ---- Task liveness and watchdog ---- */
+
+static uint8_t register_task(qset_health_t *health, uint32_t timeout_ms, bool critical,
+                             uint64_t now_ms)
+{
+    uint8_t id = 0xffu;
+    assert(qset_health_register_task(health, timeout_ms, critical, now_ms, &id) ==
+           QSET_HEALTH_OK);
+    return id;
+}
+
+static void checkin(qset_health_t *health, uint8_t id, uint64_t now_ms)
+{
+    assert(qset_health_task_checkin(health, id, now_ms) == QSET_HEALTH_OK);
+}
+
+static void test_watchdog_with_no_critical_tasks(void)
+{
+    qset_health_t health;
+
+    start_nominal(&health);
+    assert(qset_health_watchdog_may_service(&health, 0u));
+    /* A noncritical task never blocks the watchdog, even when stalled. */
+    (void)register_task(&health, 100u, false, 0u);
+    assert(qset_health_watchdog_may_service(&health, 5000u));
+}
+
+static void test_stalled_critical_task_prevents_watchdog(void)
+{
+    qset_health_t health;
+    uint8_t id;
+
+    start_nominal(&health);
+    id = register_task(&health, 500u, true, 0u);
+
+    /* Healthy up to and including its timeout; the deadline counts from
+     * registration. */
+    assert(qset_health_watchdog_may_service(&health, 0u));
+    assert(qset_health_watchdog_may_service(&health, 500u));
+    /* One millisecond late: stalled, no watchdog service. */
+    assert(!qset_health_watchdog_may_service(&health, 501u));
+    assert(!qset_health_watchdog_may_service(&health, 60000u));
+
+    /* Live evaluation: a check-in restores service at once, without a tick. */
+    checkin(&health, id, 60000u);
+    assert(qset_health_watchdog_may_service(&health, 60000u));
+    assert(qset_health_watchdog_may_service(&health, 60500u));
+    assert(!qset_health_watchdog_may_service(&health, 60501u));
+}
+
+static void test_regular_checkins_keep_watchdog_serviced(void)
+{
+    qset_health_t health;
+    uint8_t fast;
+    uint8_t slow;
+    uint64_t now;
+
+    start_nominal(&health);
+    fast = register_task(&health, 100u, true, 0u);
+    slow = register_task(&health, 1000u, true, 0u);
+    for (now = 0u; now <= 9000u; now += 50u) {
+        checkin(&health, fast, now);
+        if (now % 1000u == 0u) {
+            checkin(&health, slow, now);
+        }
+        assert(qset_health_watchdog_may_service(&health, now));
+    }
+}
+
+static void test_every_critical_task_must_be_healthy(void)
+{
+    qset_health_t health;
+    uint8_t a;
+    uint8_t b;
+    uint8_t c;
+
+    start_nominal(&health);
+    a = register_task(&health, 1000u, true, 0u);
+    b = register_task(&health, 1000u, true, 0u);
+    c = register_task(&health, 1000u, false, 0u);
+
+    /* Only b stalls: service stops. */
+    checkin(&health, a, 1000u);
+    checkin(&health, c, 1000u);
+    assert(!qset_health_watchdog_may_service(&health, 1500u));
+    checkin(&health, b, 1500u);
+    assert(qset_health_watchdog_may_service(&health, 1500u));
+
+    /* Only the noncritical c stalls: service continues. */
+    checkin(&health, a, 2400u);
+    checkin(&health, b, 2400u);
+    assert(qset_health_watchdog_may_service(&health, 3000u));
+}
+
+static void test_watchdog_query_rejects_bad_input(void)
+{
+    qset_health_t health = {0};
+
+    assert(!qset_health_watchdog_may_service(0, 0u));
+    assert(!qset_health_watchdog_may_service(&health, 0u));
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    tick(&health, 1000u);
+    /* A time earlier than a previous call is refused. */
+    assert(!qset_health_watchdog_may_service(&health, 999u));
+    assert(qset_health_watchdog_may_service(&health, 1000u));
+}
+
+static void test_stalled_task_degrades_and_is_counted(void)
+{
+    qset_health_t health;
+    uint8_t critical;
+    uint8_t other;
+    uint64_t now;
+
+    start_nominal(&health);
+    critical = register_task(&health, 500u, true, 0u);
+    other = register_task(&health, 500u, false, 0u);
+
+    /* Both healthy at their deadline. */
+    checkin(&health, other, 400u);
+    tick_all_present(&health, 500u);
+    assert(count_of(&health) == 0u);
+    assert(state_of(&health) == ST_NOMINAL);
+
+    /* The critical task stalls: an active fault at the tick, so Degraded.
+     * Not Safe: the withheld watchdog deals with a stalled critical task. */
+    tick_all_present(&health, 501u);
+    assert(count_of(&health) == 1u);
+    assert(state_of(&health) == ST_DEGRADED);
+
+    /* The noncritical task stalls too: two distinct faults. */
+    checkin(&health, other, 800u);
+    tick_all_present(&health, 1301u);
+    assert(count_of(&health) == 2u);
+
+    /* Both check in again. The watchdog may be serviced at once, but they stay
+     * counted until they have kept checking in for the stability time. */
+    for (now = 1400u; now < 1400u + STABLE; now += 100u) {
+        checkin(&health, critical, now);
+        checkin(&health, other, now);
+        tick_all_present(&health, now);
+        assert(count_of(&health) == 2u);
+        assert(qset_health_watchdog_may_service(&health, now));
+    }
+    checkin(&health, critical, 1400u + STABLE);
+    checkin(&health, other, 1400u + STABLE);
+    tick_all_present(&health, 1400u + STABLE);
+    assert(count_of(&health) == 0u);
+    assert(state_of(&health) == ST_NOMINAL);
+}
+
+static void test_stall_during_recovery_restarts_it(void)
+{
+    qset_health_t health;
+    uint8_t id;
+
+    start_nominal(&health);
+    id = register_task(&health, 500u, false, 0u);
+    tick_all_present(&health, 501u);
+    assert(count_of(&health) == 1u);
+
+    checkin(&health, id, 1000u);
+    tick_all_present(&health, 1000u);
+    /* Stalls again before it is stable. */
+    tick_all_present(&health, 1501u);
+    tick_all_present(&health, 1000u + STABLE);
+    assert(count_of(&health) == 1u);
+}
+
+static void test_task_registration(void)
+{
+    qset_health_t health = {0};
+    uint8_t id = 0xffu;
+    uint32_t i;
+
+    assert(qset_health_register_task(0, 100u, true, 0u, &id) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_register_task(&health, 100u, true, 0u, &id) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_init(&health, OBC, 1000u) == QSET_HEALTH_OK);
+    assert(qset_health_register_task(&health, 100u, true, 1000u, 0) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_register_task(&health, 0u, true, 1000u, &id) ==
+           QSET_HEALTH_INVALID_ARGUMENT);
+    assert(qset_health_register_task(&health, 100u, true, 999u, &id) ==
+           QSET_HEALTH_INVALID_ARGUMENT);
+    assert(id == 0xffu);
+
+    /* IDs are assigned in order until the table is full. */
+    for (i = 0u; i < QSET_HEALTH_MAX_TASKS; i++) {
+        assert(register_task(&health, 100u, false, 1000u) == (uint8_t)i);
+    }
+    assert(qset_health_register_task(&health, 100u, false, 1000u, &id) == QSET_HEALTH_FULL);
+    assert(id == 0xffu);
+}
+
+static void test_task_checkin_argument_checks(void)
+{
+    qset_health_t health = {0};
+    uint8_t id;
+
+    assert(qset_health_task_checkin(0, 0u, 0u) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_task_checkin(&health, 0u, 0u) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* Not registered yet, or out of range. */
+    assert(qset_health_task_checkin(&health, 0u, 0u) == QSET_HEALTH_INVALID_ARGUMENT);
+    assert(qset_health_task_checkin(&health, QSET_HEALTH_MAX_TASKS, 0u) ==
+           QSET_HEALTH_INVALID_ARGUMENT);
+    id = register_task(&health, 500u, true, 1000u);
+    /* A time in the past is rejected and does not count as a check-in. */
+    assert(qset_health_task_checkin(&health, id, 999u) == QSET_HEALTH_INVALID_ARGUMENT);
+    assert(!qset_health_watchdog_may_service(&health, 1501u));
+}
+
 int main(void)
 {
     test_init_and_argument_checks();
@@ -1459,6 +1670,15 @@ int main(void)
     test_uptime_counts_from_reset_not_init();
     test_uptime_is_monotonic_and_wraps();
     test_uptime_argument_checks();
+    test_watchdog_with_no_critical_tasks();
+    test_stalled_critical_task_prevents_watchdog();
+    test_regular_checkins_keep_watchdog_serviced();
+    test_every_critical_task_must_be_healthy();
+    test_watchdog_query_rejects_bad_input();
+    test_stalled_task_degrades_and_is_counted();
+    test_stall_during_recovery_restarts_it();
+    test_task_registration();
+    test_task_checkin_argument_checks();
     puts("Portable C health manager: passed");
     return 0;
 }
