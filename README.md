@@ -24,10 +24,13 @@ sensor message is not a QSET production message.
 - An allocation-free mock controller provides deterministic FIFO loopback,
   manual timestamps, and fault/recovery/controller-event/corrupt-frame
   injection for host tests.
+- A portable C health manager schedules this node's heartbeat once per
+  second from an injected monotonic millisecond clock, with no RTOS or
+  hardware calls.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).
-- Rust unit tests, linked C integration tests, the standalone transport test,
+- Rust unit tests, linked C integration tests, the standalone transport and health tests,
   and node-configuration tests run with `make test`.
 
 Rust owns application-protocol decisions. C owns the portable transport and
@@ -58,9 +61,11 @@ panic/fault policy during board integration.
 - `protocol/include/qset_local_node.h`: local node identity and its build-time checks
 - `protocol/include/qset_can_transport.h`: portable C controller contract
 - `protocol/include/qset_can_mock.h`: host mock interface and static storage
-- `protocol/src`: portable transport wrapper and mock implementation
+- `protocol/include/qset_health.h`: portable C health manager contract
+- `protocol/src`: portable transport wrapper, mock implementation, and health manager
 - `protocol/tests/test_c_api.c`: linked C/Rust boundary test
 - `protocol/tests/test_can_transport.c`: standalone C transport/mock test
+- `protocol/tests/test_health.c`: standalone C health manager test
 - `protocol/tests/test_node_config.c`: host test built once per node configuration
 - `docs/FREERTOS_DESIGN.md`: implemented C boundary and planned RTOS integration
 - `docs/IMPLEMENTATION_DECISIONS.md`: approved implementation policy and deferred decisions

@@ -11,7 +11,7 @@ TRANSPORT_SOURCES := protocol/src/qset_can_transport.c protocol/src/qset_can_moc
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test node-config node-test node-test-reject clean
+.PHONY: all test rust-test rust-check-no-std c-test transport-test health-test node-config node-test node-test-reject clean
 
 all: $(RUST_STATICLIB)
 
@@ -62,6 +62,15 @@ build/test_can_transport: protocol/tests/test_can_transport.c $(TRANSPORT_SOURCE
 
 transport-test: build/test_can_transport
 	./build/test_can_transport
+
+build/test_health: protocol/tests/test_health.c protocol/src/qset_health.c \
+                   protocol/include/qset_health.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_health.c \
+	    protocol/src/qset_health.c -o $@
+
+health-test: build/test_health
+	./build/test_health
 
 # Node configuration tests (run by make test):
 #   Tests 1-6  (node-test):        OBC, ADCS, COMMS, PAYLOAD, BATT, MPPT each
@@ -127,7 +136,7 @@ node-test-reject:
 	fi
 	@echo "PASSED  missing ID: rejected as expected"
 
-test: rust-test rust-check-no-std c-test transport-test node-test node-test-reject
+test: rust-test rust-check-no-std c-test transport-test health-test node-test node-test-reject
 
 clean:
 	cargo clean --manifest-path $(RUST_MANIFEST)
