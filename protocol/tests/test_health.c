@@ -14,6 +14,24 @@ static qset_health_result_t take(qset_health_t *health, uint64_t now_ms)
     return qset_health_take_heartbeat(health, now_ms, &state);
 }
 
+static void beat(qset_health_t *health, uint8_t node, uint64_t now_ms)
+{
+    assert(qset_health_heartbeat_received(health, node, QSET_CAN_NODE_STATE_NOMINAL, now_ms) ==
+           QSET_HEALTH_OK);
+}
+
+static void tick(qset_health_t *health, uint64_t now_ms)
+{
+    assert(qset_health_tick(health, now_ms) == QSET_HEALTH_OK);
+}
+
+static bool is_missing(const qset_health_t *health, uint8_t node)
+{
+    qset_health_peer_t peer;
+    assert(qset_health_get_peer(health, node, &peer) == QSET_HEALTH_OK);
+    return peer.missing;
+}
+
 static void test_init_and_argument_checks(void)
 {
     qset_health_t health = {0};
@@ -290,6 +308,195 @@ static void test_subsystem_records_only_obc_heartbeats(void)
     assert(peer.last_heard_ms == 250u);
 }
 
+static void test_three_missed_heartbeats_declare_missing(void)
+{
+    qset_health_t health = {0};
+
+    assert(QSET_HEALTH_MISSED_HEARTBEATS == 3u);
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    beat(&health, QSET_CAN_NODE_ADCS, 0u);
+    beat(&health, QSET_CAN_NODE_ADCS, 1000u);
+    beat(&health, QSET_CAN_NODE_ADCS, 2000u);
+
+    /* Heartbeats at 3000, 4000 and 5000 are missed. One or two missed is
+     * not missing; the node is missing as soon as the third is overdue. */
+    tick(&health, 3001u);
+    assert(!is_missing(&health, QSET_CAN_NODE_ADCS));
+    tick(&health, 4001u);
+    assert(!is_missing(&health, QSET_CAN_NODE_ADCS));
+    tick(&health, 5000u);
+    assert(!is_missing(&health, QSET_CAN_NODE_ADCS));
+    tick(&health, 5001u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+
+    /* It stays missing while silent. */
+    tick(&health, 20000u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+}
+
+static void test_regular_heartbeats_never_missing(void)
+{
+    qset_health_t health = {0};
+    uint64_t now;
+    uint8_t node;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* Every subsystem beats once per second for 60 s; tick every 100 ms. */
+    for (now = 0u; now < 60u * PERIOD; now += 100u) {
+        if (now % PERIOD == 0u) {
+            for (node = QSET_CAN_NODE_ADCS; node <= QSET_CAN_NODE_MPPT; node++) {
+                beat(&health, node, now);
+            }
+        }
+        tick(&health, now);
+        for (node = QSET_CAN_NODE_ADCS; node <= QSET_CAN_NODE_MPPT; node++) {
+            assert(!is_missing(&health, node));
+        }
+    }
+}
+
+static void test_each_node_is_judged_separately(void)
+{
+    qset_health_t health = {0};
+    uint64_t now;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* Only BATT keeps beating. */
+    for (now = 0u; now <= 6000u; now += PERIOD) {
+        beat(&health, QSET_CAN_NODE_BATT, now);
+        tick(&health, now);
+    }
+    assert(!is_missing(&health, QSET_CAN_NODE_BATT));
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+    assert(is_missing(&health, QSET_CAN_NODE_COMMS));
+    assert(is_missing(&health, QSET_CAN_NODE_PAYLOAD));
+    assert(is_missing(&health, QSET_CAN_NODE_MPPT));
+}
+
+static void test_never_heard_node_is_timed_from_init(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, OBC, 10000u) == QSET_HEALTH_OK);
+    tick(&health, 13000u);
+    assert(!is_missing(&health, QSET_CAN_NODE_COMMS));
+    tick(&health, 13001u);
+    assert(is_missing(&health, QSET_CAN_NODE_COMMS));
+}
+
+static void test_late_tick_still_declares_missing(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    beat(&health, QSET_CAN_NODE_PAYLOAD, 0u);
+    /* No tick until long after the deadline. */
+    tick(&health, 9000u);
+    assert(is_missing(&health, QSET_CAN_NODE_PAYLOAD));
+}
+
+static void test_subsystem_declares_obc_missing(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, QSET_CAN_NODE_MPPT, 0u) == QSET_HEALTH_OK);
+    beat(&health, OBC, 500u);
+    tick(&health, 3500u);
+    assert(!is_missing(&health, OBC));
+    tick(&health, 3501u);
+    assert(is_missing(&health, OBC));
+}
+
+static void test_missing_node_recovers_after_good_heartbeats(void)
+{
+    qset_health_t health = {0};
+    qset_health_peer_t peer;
+
+    assert(QSET_HEALTH_RECOVERY_HEARTBEATS == 3u);
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    tick(&health, 3001u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+
+    /* One or two good heartbeats are not enough. */
+    beat(&health, QSET_CAN_NODE_ADCS, 4000u);
+    tick(&health, 4000u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+    assert(qset_health_get_peer(&health, QSET_CAN_NODE_ADCS, &peer) == QSET_HEALTH_OK);
+    assert(peer.recovery_heartbeats == 1u);
+    beat(&health, QSET_CAN_NODE_ADCS, 5000u);
+    tick(&health, 5000u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+
+    /* The third recovers it at the next tick. */
+    beat(&health, QSET_CAN_NODE_ADCS, 6000u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+    tick(&health, 6000u);
+    assert(!is_missing(&health, QSET_CAN_NODE_ADCS));
+    assert(qset_health_get_peer(&health, QSET_CAN_NODE_ADCS, &peer) == QSET_HEALTH_OK);
+    assert(peer.recovery_heartbeats == 0u);
+
+    /* Once present, it is judged by the normal timeout again. */
+    tick(&health, 9000u);
+    assert(!is_missing(&health, QSET_CAN_NODE_ADCS));
+    tick(&health, 9001u);
+    assert(is_missing(&health, QSET_CAN_NODE_ADCS));
+}
+
+static void test_recovery_restarts_after_another_timeout(void)
+{
+    qset_health_t health = {0};
+    qset_health_peer_t peer;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    tick(&health, 3001u);
+    beat(&health, QSET_CAN_NODE_COMMS, 4000u);
+    beat(&health, QSET_CAN_NODE_COMMS, 5000u);
+    tick(&health, 5000u);
+    assert(is_missing(&health, QSET_CAN_NODE_COMMS));
+
+    /* Silent again past the timeout: the count restarts. */
+    tick(&health, 8001u);
+    assert(qset_health_get_peer(&health, QSET_CAN_NODE_COMMS, &peer) == QSET_HEALTH_OK);
+    assert(peer.missing && peer.recovery_heartbeats == 0u);
+
+    beat(&health, QSET_CAN_NODE_COMMS, 8500u);
+    beat(&health, QSET_CAN_NODE_COMMS, 9500u);
+    tick(&health, 9500u);
+    assert(is_missing(&health, QSET_CAN_NODE_COMMS));
+    beat(&health, QSET_CAN_NODE_COMMS, 10500u);
+    tick(&health, 10500u);
+    assert(!is_missing(&health, QSET_CAN_NODE_COMMS));
+}
+
+static void test_long_gap_without_tick_restarts_recovery(void)
+{
+    qset_health_t health = {0};
+    qset_health_peer_t peer;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    tick(&health, 3001u);
+    beat(&health, QSET_CAN_NODE_BATT, 4000u);
+    beat(&health, QSET_CAN_NODE_BATT, 5000u);
+    /* A gap over the timeout between heartbeats restarts the count even if no
+     * tick ran in between. */
+    beat(&health, QSET_CAN_NODE_BATT, 8001u);
+    assert(qset_health_get_peer(&health, QSET_CAN_NODE_BATT, &peer) == QSET_HEALTH_OK);
+    assert(peer.recovery_heartbeats == 1u);
+    tick(&health, 8001u);
+    assert(is_missing(&health, QSET_CAN_NODE_BATT));
+}
+
+static void test_tick_argument_checks(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_tick(0, 0u) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_tick(&health, 0u) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_init(&health, OBC, 1000u) == QSET_HEALTH_OK);
+    assert(qset_health_tick(&health, 999u) == QSET_HEALTH_INVALID_ARGUMENT);
+    tick(&health, 1000u);
+}
+
 static void test_time_must_not_go_backwards(void)
 {
     qset_health_t health = {0};
@@ -318,6 +525,16 @@ int main(void)
     test_heartbeat_received_rejects_bad_input();
     test_every_subsystem_monitors_the_obc();
     test_subsystem_records_only_obc_heartbeats();
+    test_three_missed_heartbeats_declare_missing();
+    test_regular_heartbeats_never_missing();
+    test_each_node_is_judged_separately();
+    test_never_heard_node_is_timed_from_init();
+    test_late_tick_still_declares_missing();
+    test_subsystem_declares_obc_missing();
+    test_missing_node_recovers_after_good_heartbeats();
+    test_recovery_restarts_after_another_timeout();
+    test_long_gap_without_tick_restarts_recovery();
+    test_tick_argument_checks();
     puts("Portable C health manager: passed");
     return 0;
 }

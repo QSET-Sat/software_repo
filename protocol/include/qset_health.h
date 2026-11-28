@@ -21,6 +21,17 @@ extern "C" {
 /* Every node sends a heartbeat once per second. */
 #define QSET_HEALTH_HEARTBEAT_PERIOD_MS 1000u
 
+/* A monitored node is missing once more than this many heartbeat periods
+ * pass without a heartbeat from it. */
+#define QSET_HEALTH_MISSED_HEARTBEATS 3u
+
+/* Heartbeats a missing node must send, without timing out again, before it
+ * counts as present. Provisional (deferred decision 9); override at build
+ * time. */
+#ifndef QSET_HEALTH_RECOVERY_HEARTBEATS
+#define QSET_HEALTH_RECOVERY_HEARTBEATS 3u
+#endif
+
 typedef enum {
     QSET_HEALTH_OK = 0,
     QSET_HEALTH_NULL_POINTER = -1,
@@ -37,6 +48,10 @@ typedef struct {
     bool heard;
     qset_can_node_state_t last_state;
     uint64_t last_heard_ms;
+    /* Declared missing by qset_health_tick. */
+    bool missing;
+    /* While missing: heartbeats received since the node last timed out. */
+    uint8_t recovery_heartbeats;
 } qset_health_peer_t;
 
 /* Indexed by node ID; index 0 is unused. */
@@ -48,6 +63,7 @@ typedef struct {
     bool initialized;
     uint8_t local_node;
     qset_can_node_state_t state;
+    uint64_t start_ms;
     uint64_t last_now_ms;
     uint64_t next_heartbeat_ms;
     qset_health_peer_t peers[QSET_HEALTH_PEER_SLOTS];
@@ -93,6 +109,18 @@ qset_health_result_t qset_health_heartbeat_received(qset_health_t *health,
                                                     uint8_t source_node,
                                                     qset_can_node_state_t state,
                                                     uint64_t now_ms);
+
+/* Evaluates missing and recovered monitored nodes at now_ms. Call
+ * periodically from the health task, well inside the heartbeat period.
+ * - A present node becomes missing when more than QSET_HEALTH_MISSED_HEARTBEATS
+ *   periods have passed since its last heartbeat, or since init if it has
+ *   never been heard.
+ * - A missing node becomes present once it has sent
+ *   QSET_HEALTH_RECOVERY_HEARTBEATS heartbeats with no gap longer than that
+ *   timeout; a longer gap restarts the count.
+ * INVALID_ARGUMENT if now_ms is earlier than a previous call; INVALID_STATE
+ * before init. */
+qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms);
 
 /* Copies what is known about a monitored peer. INVALID_ARGUMENT for a node
  * this node does not monitor; INVALID_STATE before init. */

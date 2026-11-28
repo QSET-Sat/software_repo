@@ -28,7 +28,8 @@ sensor message is not a QSET production message.
   second, starting in the Starting state, from an injected monotonic
   millisecond clock, with no RTOS or hardware calls. The OBC monitors every
   subsystem and every subsystem monitors the OBC, recording each monitored
-  node's latest heartbeat.
+  node's latest heartbeat. Three missed heartbeats declare a node missing,
+  and it recovers after a provisional three good heartbeats.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).
