@@ -173,25 +173,14 @@ qset_health_result_t qset_health_get_peer(const qset_health_t *health,
     return QSET_HEALTH_OK;
 }
 
-qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
+/* Decides missing and recovered monitored nodes. */
+static void evaluate_peers(qset_health_t *health, uint64_t now_ms)
 {
-    qset_health_result_t result;
     uint8_t node;
 
-    if (health == 0) {
-        return QSET_HEALTH_NULL_POINTER;
-    }
-    if (!health->initialized) {
-        return QSET_HEALTH_INVALID_STATE;
-    }
-    result = advance_time(health, now_ms);
-    if (result != QSET_HEALTH_OK) {
-        return result;
-    }
     if (now_ms - health->start_ms < QSET_HEALTH_STARTUP_GRACE_MS) {
-        return QSET_HEALTH_OK;
+        return;
     }
-
     for (node = (uint8_t)QSET_CAN_NODE_OBC; node <= (uint8_t)QSET_CAN_NODE_MPPT; node++) {
         qset_health_peer_t *peer = &health->peers[node];
         uint64_t since_ms = peer->heard ? peer->last_heard_ms : health->start_ms;
@@ -212,6 +201,141 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
             peer->recovery_heartbeats = 0u;
         }
     }
+}
+
+static bool any_active_fault(const qset_health_t *health)
+{
+    uint32_t i;
+    uint8_t node;
+
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        if (health->faults[i].in_use) {
+            return true;
+        }
+    }
+    for (node = (uint8_t)QSET_CAN_NODE_OBC; node <= (uint8_t)QSET_CAN_NODE_MPPT; node++) {
+        if (health->peers[node].monitored && health->peers[node].missing) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool any_critical_fault(const qset_health_t *health)
+{
+    uint32_t i;
+
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        if (health->faults[i].in_use && health->faults[i].critical) {
+            return true;
+        }
+    }
+    return false;
+}
+
+qset_can_node_state_t qset_health_next_state(const qset_health_transition_inputs_t *inputs)
+{
+    if (inputs == 0) {
+        return QSET_CAN_NODE_STATE_STARTING;
+    }
+    if (inputs->current == QSET_CAN_NODE_STATE_STOPPING || inputs->stop_requested) {
+        return QSET_CAN_NODE_STATE_STOPPING;
+    }
+    if (inputs->safe_latched) {
+        return QSET_CAN_NODE_STATE_SAFE;
+    }
+    if (!inputs->initialization_complete) {
+        return QSET_CAN_NODE_STATE_STARTING;
+    }
+    if (inputs->any_active_fault) {
+        return QSET_CAN_NODE_STATE_DEGRADED;
+    }
+    return QSET_CAN_NODE_STATE_NOMINAL;
+}
+
+qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
+{
+    qset_health_result_t result;
+    qset_health_transition_inputs_t inputs;
+    qset_can_node_state_t previous;
+
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    result = advance_time(health, now_ms);
+    if (result != QSET_HEALTH_OK) {
+        return result;
+    }
+
+    evaluate_peers(health, now_ms);
+
+    inputs.current = health->state;
+    inputs.initialization_complete = health->initialization_complete;
+    inputs.stop_requested = health->stop_requested;
+    inputs.safe_latched = health->safe_latched;
+    inputs.any_active_fault = any_active_fault(health);
+
+    previous = health->state;
+    health->state = qset_health_next_state(&inputs);
+    if (health->state == QSET_CAN_NODE_STATE_SAFE && previous != QSET_CAN_NODE_STATE_SAFE &&
+        health->safe_entry != 0) {
+        health->safe_entry(health->safe_context);
+    }
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_initialization_complete(qset_health_t *health)
+{
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    health->initialization_complete = true;
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_request_stopping(qset_health_t *health)
+{
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    health->stop_requested = true;
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_request_exit_safe(qset_health_t *health)
+{
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized || health->state != QSET_CAN_NODE_STATE_SAFE ||
+        any_critical_fault(health)) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    health->safe_latched = false;
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_set_safe_entry(qset_health_t *health,
+                                                qset_health_safe_entry_fn_t fn,
+                                                void *context)
+{
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    health->safe_entry = fn;
+    health->safe_context = fn != 0 ? context : 0;
     return QSET_HEALTH_OK;
 }
 
@@ -230,9 +354,11 @@ static uint32_t find_fault(const qset_health_t *health, uint16_t id)
 
 qset_health_result_t qset_health_raise_fault(qset_health_t *health,
                                              uint16_t id,
+                                             qset_health_fault_severity_t severity,
                                              uint64_t now_ms)
 {
     qset_health_result_t result;
+    bool critical;
     uint32_t i;
 
     if (health == 0) {
@@ -241,17 +367,28 @@ qset_health_result_t qset_health_raise_fault(qset_health_t *health,
     if (!health->initialized) {
         return QSET_HEALTH_INVALID_STATE;
     }
+    if (severity != QSET_HEALTH_FAULT_RECOVERABLE && severity != QSET_HEALTH_FAULT_CRITICAL) {
+        return QSET_HEALTH_INVALID_ARGUMENT;
+    }
     result = advance_time(health, now_ms);
     if (result != QSET_HEALTH_OK) {
         return result;
     }
-    if (find_fault(health, id) < QSET_HEALTH_MAX_FAULTS) {
-        return QSET_HEALTH_OK;
+
+    critical = severity == QSET_HEALTH_FAULT_CRITICAL;
+    if (critical) {
+        health->safe_latched = true;
     }
 
+    i = find_fault(health, id);
+    if (i < QSET_HEALTH_MAX_FAULTS) {
+        health->faults[i].critical = health->faults[i].critical || critical;
+        return QSET_HEALTH_OK;
+    }
     for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
         if (!health->faults[i].in_use) {
             health->faults[i].in_use = true;
+            health->faults[i].critical = critical;
             health->faults[i].id = id;
             return QSET_HEALTH_OK;
         }
@@ -283,6 +420,7 @@ qset_health_result_t qset_health_clear_fault(qset_health_t *health,
     i = find_fault(health, id);
     if (i < QSET_HEALTH_MAX_FAULTS) {
         health->faults[i].in_use = false;
+        health->faults[i].critical = false;
         health->faults[i].id = 0u;
     }
     return QSET_HEALTH_OK;

@@ -56,12 +56,33 @@ typedef enum {
     QSET_HEALTH_FULL = -5
 } qset_health_result_t;
 
+typedef enum {
+    /* Recoverable capability loss: Nominal becomes Degraded. */
+    QSET_HEALTH_FAULT_RECOVERABLE = 0,
+    /* Locally detected critical fault: Safe from any state but Stopping. */
+    QSET_HEALTH_FAULT_CRITICAL = 1
+} qset_health_fault_severity_t;
+
 /* One active fault. Fault IDs are assigned by the firmware; every uint16_t
  * value is allowed. */
 typedef struct {
     bool in_use;
+    bool critical;
     uint16_t id;
 } qset_health_fault_slot_t;
+
+/* Inputs to the pure state-transition rule, qset_health_next_state. */
+typedef struct {
+    qset_can_node_state_t current;
+    bool initialization_complete;
+    bool stop_requested;
+    bool safe_latched;
+    /* Any active fault or missing monitored node. */
+    bool any_active_fault;
+} qset_health_transition_inputs_t;
+
+/* Subsystem-specific Safe action; see qset_health_set_safe_entry. */
+typedef void (*qset_health_safe_entry_fn_t)(void *context);
 
 /* What this node knows about one peer it monitors. */
 typedef struct {
@@ -89,6 +110,11 @@ typedef struct {
     uint64_t start_ms;
     uint64_t last_now_ms;
     uint64_t next_heartbeat_ms;
+    bool initialization_complete;
+    bool stop_requested;
+    bool safe_latched;
+    qset_health_safe_entry_fn_t safe_entry;
+    void *safe_context;
     qset_health_peer_t peers[QSET_HEALTH_PEER_SLOTS];
     qset_health_fault_slot_t faults[QSET_HEALTH_MAX_FAULTS];
     /* Raises refused because the registry was full; saturates. */
@@ -104,6 +130,15 @@ typedef struct {
 qset_health_result_t qset_health_init(qset_health_t *health,
                                       uint8_t local_node,
                                       uint64_t now_ms);
+
+/* The pure transition rule applied by qset_health_tick. In priority order:
+ * 1. Stopping is terminal; a stop request enters it from any state.
+ * 2. Safe while latched by a critical fault, from any other state.
+ * 3. Starting until required initialization completes.
+ * 4. Degraded while any fault is active or a monitored node is missing.
+ * 5. Nominal otherwise.
+ * Returns Starting for a null pointer. */
+qset_can_node_state_t qset_health_next_state(const qset_health_transition_inputs_t *inputs);
 
 /* Current node state. INVALID_STATE before init. */
 qset_health_result_t qset_health_get_state(const qset_health_t *health,
@@ -136,8 +171,32 @@ qset_health_result_t qset_health_heartbeat_received(qset_health_t *health,
                                                     qset_can_node_state_t state,
                                                     uint64_t now_ms);
 
-/* Evaluates missing and recovered monitored nodes at now_ms. Call
- * periodically from the health task, well inside the heartbeat period.
+/* Reports that required initialization succeeded. Starting is left at the
+ * next tick. INVALID_STATE before init. */
+qset_health_result_t qset_health_initialization_complete(qset_health_t *health);
+
+/* Reports an imminent controlled reset or shutdown. Stopping is entered at
+ * the next tick and is never left. INVALID_STATE before init. */
+qset_health_result_t qset_health_request_stopping(qset_health_t *health);
+
+/* Leaves Safe. Valid only in Safe with no critical fault active; otherwise
+ * INVALID_STATE and nothing changes. The next tick re-evaluates the state.
+ * Nothing calls this in version 1: Safe is left by reset. A future command or
+ * automatic policy may call it. */
+qset_health_result_t qset_health_request_exit_safe(qset_health_t *health);
+
+/* Installs the subsystem's Safe-entry action, or removes it with fn null.
+ * Exact Safe behavior is subsystem-specific and deferred, so this module only
+ * calls fn(context) once from qset_health_tick each time the node enters
+ * Safe. fn must not block and must not call back into this module.
+ * INVALID_STATE before init. */
+qset_health_result_t qset_health_set_safe_entry(qset_health_t *health,
+                                                qset_health_safe_entry_fn_t fn,
+                                                void *context);
+
+/* Evaluates missing and recovered monitored nodes, then the node state, at
+ * now_ms. Call periodically from the health task, well inside the heartbeat
+ * period. Reports take effect on the state only here.
  * - Before QSET_HEALTH_STARTUP_GRACE_MS has passed since init, no node is
  *   declared missing. From then on the rules below apply, so a node silent
  *   through the whole grace period is missing as soon as it ends.
@@ -157,16 +216,21 @@ qset_health_result_t qset_health_get_peer(const qset_health_t *health,
                                           uint8_t node,
                                           qset_health_peer_t *out_peer);
 
-/* Raises fault id. Raising an already active fault changes nothing. FULL
- * when the registry has no free slot: the fault is not recorded and the
- * refusal is counted. INVALID_ARGUMENT if now_ms is earlier than a previous
- * call; INVALID_STATE before init. A rejected call changes nothing else. */
+/* Raises fault id. Raising an already active fault changes nothing, except
+ * that raising it as critical makes it critical; it never becomes
+ * recoverable again while active. A critical raise latches Safe.
+ * FULL when the registry has no free slot: the fault is not recorded and the
+ * refusal is counted, but a critical raise still latches Safe.
+ * INVALID_ARGUMENT for an unknown severity or a time earlier than a previous
+ * call; INVALID_STATE before init. A rejected call changes nothing. */
 qset_health_result_t qset_health_raise_fault(qset_health_t *health,
                                              uint16_t id,
+                                             qset_health_fault_severity_t severity,
                                              uint64_t now_ms);
 
 /* Clears fault id and frees its slot. Clearing a fault that is not active
- * returns OK and changes nothing. INVALID_ARGUMENT if now_ms is earlier than
+ * returns OK and changes nothing. Clearing a critical fault does not leave
+ * Safe; see qset_health_request_exit_safe. INVALID_ARGUMENT if now_ms is earlier than
  * a previous call; INVALID_STATE before init. */
 qset_health_result_t qset_health_clear_fault(qset_health_t *health,
                                              uint16_t id,
