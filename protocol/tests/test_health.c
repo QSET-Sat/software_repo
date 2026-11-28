@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #define PERIOD QSET_HEALTH_HEARTBEAT_PERIOD_MS
+#define STABLE ((uint64_t)QSET_HEALTH_FAULT_CLEAR_STABILITY_MS)
 #define OBC ((uint8_t)QSET_CAN_NODE_OBC)
 
 /* Takes a heartbeat, discarding the state; for schedule-only tests. */
@@ -577,7 +578,12 @@ static void test_fault_raise_and_clear(void)
     assert(fault_active(&health, 0u));
     assert(fault_active(&health, 0xffffu));
 
+    /* A cleared fault stays active until it has been clear long enough. */
     assert(qset_health_clear_fault(&health, 7u, 200u) == QSET_HEALTH_OK);
+    assert(fault_active(&health, 7u));
+    tick(&health, 200u + STABLE - 1u);
+    assert(fault_active(&health, 7u));
+    tick(&health, 200u + STABLE);
     assert(!fault_active(&health, 7u));
     assert(fault_active(&health, 0u));
     assert(fault_active(&health, 0xffffu));
@@ -598,11 +604,14 @@ static void test_fault_repeats_and_unknown_clears(void)
     }
     /* One clear removes it, however often it was raised. */
     assert(qset_health_clear_fault(&health, 42u, 0u) == QSET_HEALTH_OK);
+    tick(&health, STABLE);
     assert(!fault_active(&health, 42u));
 
     /* Clearing a fault that is not active is harmless. */
-    assert(qset_health_clear_fault(&health, 42u, 0u) == QSET_HEALTH_OK);
-    assert(qset_health_clear_fault(&health, 999u, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_clear_fault(&health, 42u, STABLE) == QSET_HEALTH_OK);
+    assert(qset_health_clear_fault(&health, 999u, STABLE) == QSET_HEALTH_OK);
+    tick(&health, 2u * STABLE);
+    assert(!fault_active(&health, 42u));
     assert(fault_active(&health, 1000u));
 }
 
@@ -627,14 +636,18 @@ static void test_fault_registry_full(void)
     assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_OK);
     assert(refused == 2u);
 
-    /* A cleared slot is reused. */
+    /* A clearing fault keeps its slot; once stable, the slot is reused. */
     assert(qset_health_clear_fault(&health, 3u, 0u) == QSET_HEALTH_OK);
-    assert(qset_health_raise_fault(&health, 500u, QSET_HEALTH_FAULT_RECOVERABLE, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_raise_fault(&health, 500u, QSET_HEALTH_FAULT_RECOVERABLE, 0u) == QSET_HEALTH_FULL);
+    tick(&health, STABLE);
+    assert(qset_health_raise_fault(&health, 500u, QSET_HEALTH_FAULT_RECOVERABLE, STABLE) == QSET_HEALTH_OK);
     assert(fault_active(&health, 500u));
+    assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_OK);
+    assert(refused == 3u);
 
     /* The refusal counter saturates. */
     health.fault_registry_full = UINT32_MAX;
-    assert(qset_health_raise_fault(&health, 502u, QSET_HEALTH_FAULT_RECOVERABLE, 0u) == QSET_HEALTH_FULL);
+    assert(qset_health_raise_fault(&health, 502u, QSET_HEALTH_FAULT_RECOVERABLE, STABLE) == QSET_HEALTH_FULL);
     assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_OK);
     assert(refused == UINT32_MAX);
 }
@@ -834,6 +847,13 @@ static void test_nominal_degraded_nominal(void)
     assert(state_of(&health) == ST_DEGRADED);
     clear_fault(&health, 6u, 400u);
     tick(&health, 400u);
+    assert(state_of(&health) == ST_DEGRADED);
+
+    /* Nominal only after the last fault has been clear for the stability
+     * interval. Fault 5 was stable earlier; fault 6 at 400 + STABLE. */
+    tick(&health, 400u + STABLE - 1u);
+    assert(state_of(&health) == ST_DEGRADED);
+    tick(&health, 400u + STABLE);
     assert(state_of(&health) == ST_NOMINAL);
 }
 
@@ -944,6 +964,8 @@ static void test_safe_is_sticky_until_exit_requested(void)
     /* Clearing it does not leave Safe on its own. */
     clear_fault(&health, 9u, 30u);
     tick(&health, 30u);
+    /* Still counted until stable, so exit is still refused. */
+    assert(qset_health_request_exit_safe(&health) == QSET_HEALTH_INVALID_STATE);
     tick(&health, 60000u);
     assert(state_of(&health) == ST_SAFE);
 
@@ -963,12 +985,13 @@ static void test_exit_safe_goes_to_degraded_or_nominal(void)
     raise_fault(&health, 9u, QSET_HEALTH_FAULT_CRITICAL, 10u);
     tick(&health, 10u);
     clear_fault(&health, 9u, 20u);
-    assert(qset_health_request_exit_safe(&health) == QSET_HEALTH_OK);
-    tick(&health, 20u);
-    /* A recoverable fault is still active. */
-    assert(state_of(&health) == ST_DEGRADED);
     clear_fault(&health, 1u, 30u);
-    tick(&health, 30u);
+    tick(&health, 20u + STABLE);
+    assert(qset_health_request_exit_safe(&health) == QSET_HEALTH_OK);
+    tick(&health, 20u + STABLE);
+    /* The recoverable fault is still counted until its own clear is stable. */
+    assert(state_of(&health) == ST_DEGRADED);
+    tick(&health, 30u + STABLE);
     assert(state_of(&health) == ST_NOMINAL);
 }
 
@@ -1103,19 +1126,21 @@ static void test_safe_entry_callback(void)
     /* Called again on a new entry after leaving Safe. */
     clear_fault(&health, 9u, 40u);
     clear_fault(&health, 10u, 40u);
+    tick(&health, 40u + STABLE);
     assert(qset_health_request_exit_safe(&health) == QSET_HEALTH_OK);
-    tick(&health, 40u);
-    raise_fault(&health, 9u, QSET_HEALTH_FAULT_CRITICAL, 50u);
-    tick(&health, 50u);
+    tick(&health, 40u + STABLE);
+    raise_fault(&health, 9u, QSET_HEALTH_FAULT_CRITICAL, 50u + STABLE);
+    tick(&health, 50u + STABLE);
     assert(safe_entry_calls == 2u);
 
     /* Removed: no further calls. */
-    clear_fault(&health, 9u, 60u);
+    clear_fault(&health, 9u, 60u + STABLE);
+    tick(&health, 60u + 2u * STABLE);
     assert(qset_health_request_exit_safe(&health) == QSET_HEALTH_OK);
-    tick(&health, 60u);
+    tick(&health, 60u + 2u * STABLE);
     assert(qset_health_set_safe_entry(&health, 0, &marker) == QSET_HEALTH_OK);
-    raise_fault(&health, 9u, QSET_HEALTH_FAULT_CRITICAL, 70u);
-    tick(&health, 70u);
+    raise_fault(&health, 9u, QSET_HEALTH_FAULT_CRITICAL, 70u + 2u * STABLE);
+    tick(&health, 70u + 2u * STABLE);
     assert(state_of(&health) == ST_SAFE);
     assert(safe_entry_calls == 2u);
 }
@@ -1138,6 +1163,163 @@ static void test_transition_argument_checks(void)
     assert(!fault_active(&health, 1u));
     tick(&health, 0u);
     assert(state_of(&health) == ST_STARTING);
+}
+
+/* ---- Active-fault count ---- */
+
+static uint8_t count_of(const qset_health_t *health)
+{
+    uint8_t count;
+    assert(qset_health_get_active_fault_count(health, &count) == QSET_HEALTH_OK);
+    return count;
+}
+
+static void test_count_is_distinct_faults_not_occurrences(void)
+{
+    qset_health_t health;
+    unsigned i;
+
+    start_nominal(&health);
+    assert(count_of(&health) == 0u);
+
+    /* Updated at the tick, together with the state. */
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 10u);
+    assert(count_of(&health) == 0u);
+    tick(&health, 10u);
+    assert(count_of(&health) == 1u);
+
+    /* Repeated occurrences do not add to it. */
+    for (i = 0u; i < 100u; i++) {
+        raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 20u);
+    }
+    tick(&health, 20u);
+    assert(count_of(&health) == 1u);
+
+    /* Distinct faults do, whatever their severity. */
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_RECOVERABLE, 30u);
+    raise_fault(&health, 3u, QSET_HEALTH_FAULT_CRITICAL, 30u);
+    tick(&health, 30u);
+    assert(count_of(&health) == 3u);
+    /* Raising an active fault as critical does not add to it. */
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_CRITICAL, 40u);
+    tick(&health, 40u);
+    assert(count_of(&health) == 3u);
+}
+
+static void test_cleared_fault_counted_until_stable(void)
+{
+    qset_health_t health;
+
+    assert(STABLE == 5000u);
+    start_nominal(&health);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 0u);
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_RECOVERABLE, 0u);
+    tick(&health, 0u);
+    assert(count_of(&health) == 2u);
+
+    clear_fault(&health, 1u, 1000u);
+    tick(&health, 1000u);
+    assert(count_of(&health) == 2u);
+    tick(&health, 1000u + STABLE - 1u);
+    assert(count_of(&health) == 2u);
+    tick(&health, 1000u + STABLE);
+    assert(count_of(&health) == 1u);
+}
+
+/* Beats every subsystem at now_ms, then ticks, so no node goes missing. */
+static void tick_all_present(qset_health_t *health, uint64_t now_ms)
+{
+    uint8_t node;
+
+    for (node = QSET_CAN_NODE_ADCS; node <= QSET_CAN_NODE_MPPT; node++) {
+        beat(health, node, now_ms);
+    }
+    tick(health, now_ms);
+}
+
+static void test_reraise_while_clearing_cancels_clear(void)
+{
+    qset_health_t health;
+
+    start_nominal(&health);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 0u);
+    clear_fault(&health, 1u, 0u);
+    /* The fault returns before it is stable. */
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 2000u);
+    tick_all_present(&health, STABLE);
+    tick_all_present(&health, 2000u + STABLE);
+    assert(count_of(&health) == 1u);
+    assert(state_of(&health) == ST_DEGRADED);
+
+    /* A new clear starts a new stability window. */
+    clear_fault(&health, 1u, 9000u);
+    tick_all_present(&health, 9000u + STABLE - 1u);
+    assert(count_of(&health) == 1u);
+    tick_all_present(&health, 9000u + STABLE);
+    assert(count_of(&health) == 0u);
+    assert(state_of(&health) == ST_NOMINAL);
+}
+
+static void test_repeated_clear_keeps_first_clear_time(void)
+{
+    qset_health_t health;
+
+    start_nominal(&health);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 0u);
+    clear_fault(&health, 1u, 1000u);
+    clear_fault(&health, 1u, 3000u);
+    clear_fault(&health, 1u, 5000u);
+    tick(&health, 1000u + STABLE);
+    assert(count_of(&health) == 0u);
+}
+
+static void test_missing_nodes_are_counted(void)
+{
+    qset_health_t health;
+    uint64_t now;
+    uint8_t node;
+
+    start_nominal(&health);
+    /* Nothing is heard: every subsystem goes missing when grace ends. */
+    tick(&health, GRACE - 1u);
+    assert(count_of(&health) == 0u);
+    tick(&health, GRACE);
+    assert(count_of(&health) == 5u);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, GRACE);
+    tick(&health, GRACE);
+    assert(count_of(&health) == 6u);
+
+    /* Each missing node counts once; it leaves the count when it recovers. */
+    for (now = GRACE + 1000u; now <= GRACE + 3000u; now += PERIOD) {
+        for (node = QSET_CAN_NODE_ADCS; node <= QSET_CAN_NODE_BATT; node++) {
+            beat(&health, node, now);
+        }
+        tick(&health, now);
+    }
+    assert(count_of(&health) == 2u);
+    assert(is_missing(&health, QSET_CAN_NODE_MPPT));
+}
+
+static void test_subsystem_counts_missing_obc(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, QSET_CAN_NODE_PAYLOAD, 0u) == QSET_HEALTH_OK);
+    tick(&health, GRACE);
+    assert(count_of(&health) == 1u);
+}
+
+static void test_count_argument_checks(void)
+{
+    qset_health_t health = {0};
+    uint8_t count = 77u;
+
+    assert(qset_health_get_active_fault_count(0, &count) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_get_active_fault_count(&health, &count) == QSET_HEALTH_INVALID_STATE);
+    assert(count == 77u);
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_get_active_fault_count(&health, 0) == QSET_HEALTH_NULL_POINTER);
+    assert(count_of(&health) == 0u);
 }
 
 int main(void)
@@ -1190,6 +1372,13 @@ int main(void)
     test_heartbeat_publishes_current_state();
     test_safe_entry_callback();
     test_transition_argument_checks();
+    test_count_is_distinct_faults_not_occurrences();
+    test_cleared_fault_counted_until_stable();
+    test_reraise_while_clearing_cancels_clear();
+    test_repeated_clear_keeps_first_clear_time();
+    test_missing_nodes_are_counted();
+    test_subsystem_counts_missing_obc();
+    test_count_argument_checks();
     puts("Portable C health manager: passed");
     return 0;
 }

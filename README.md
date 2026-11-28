@@ -32,7 +32,10 @@ sensor message is not a QSET production message.
   after a ten-second startup grace period, and it recovers after a provisional three good heartbeats. The health manager is the single
   owner of the node state and of a fixed-size active-fault registry, and
   moves between Starting, Nominal, Degraded, Safe, and Stopping by one
-  deterministic rule; subsystem Safe actions run through a callback.
+  deterministic rule; subsystem Safe actions run through a callback. The
+  active-fault count is distinct active faults and missing nodes, keeps a
+  cleared fault for a provisional five-second stability interval, and
+  saturates at 254.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).
@@ -72,6 +75,7 @@ panic/fault policy during board integration.
 - `protocol/tests/test_c_api.c`: linked C/Rust boundary test
 - `protocol/tests/test_can_transport.c`: standalone C transport/mock test
 - `protocol/tests/test_health.c`: standalone C health manager test
+- `protocol/tests/test_health_fault_count.c`: fault-count saturation test, built with a larger registry
 - `protocol/tests/test_node_config.c`: host test built once per node configuration
 - `docs/FREERTOS_DESIGN.md`: implemented C boundary and planned RTOS integration
 - `docs/IMPLEMENTATION_DECISIONS.md`: approved implementation policy and deferred decisions

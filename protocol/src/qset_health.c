@@ -203,22 +203,41 @@ static void evaluate_peers(qset_health_t *health, uint64_t now_ms)
     }
 }
 
-static bool any_active_fault(const qset_health_t *health)
+/* Removes cleared faults that have stayed clear for the stability time. */
+static void retire_stable_faults(qset_health_t *health, uint64_t now_ms)
 {
+    uint32_t i;
+
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        qset_health_fault_slot_t *slot = &health->faults[i];
+
+        if (slot->in_use && slot->clearing &&
+            now_ms - slot->clear_since_ms >= QSET_HEALTH_FAULT_CLEAR_STABILITY_MS) {
+            *slot = (qset_health_fault_slot_t){0};
+        }
+    }
+}
+
+/* Distinct active faults: registry entries plus missing monitored nodes,
+ * saturated at QSET_HEALTH_ACTIVE_FAULT_COUNT_MAX. */
+static uint8_t count_active_faults(const qset_health_t *health)
+{
+    uint32_t count = 0u;
     uint32_t i;
     uint8_t node;
 
     for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
         if (health->faults[i].in_use) {
-            return true;
+            count++;
         }
     }
     for (node = (uint8_t)QSET_CAN_NODE_OBC; node <= (uint8_t)QSET_CAN_NODE_MPPT; node++) {
         if (health->peers[node].monitored && health->peers[node].missing) {
-            return true;
+            count++;
         }
     }
-    return false;
+    return count > QSET_HEALTH_ACTIVE_FAULT_COUNT_MAX ? (uint8_t)QSET_HEALTH_ACTIVE_FAULT_COUNT_MAX
+                                                       : (uint8_t)count;
 }
 
 static bool any_critical_fault(const qset_health_t *health)
@@ -271,12 +290,14 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
     }
 
     evaluate_peers(health, now_ms);
+    retire_stable_faults(health, now_ms);
+    health->active_fault_count = count_active_faults(health);
 
     inputs.current = health->state;
     inputs.initialization_complete = health->initialization_complete;
     inputs.stop_requested = health->stop_requested;
     inputs.safe_latched = health->safe_latched;
-    inputs.any_active_fault = any_active_fault(health);
+    inputs.any_active_fault = health->active_fault_count > 0u;
 
     previous = health->state;
     health->state = qset_health_next_state(&inputs);
@@ -383,6 +404,7 @@ qset_health_result_t qset_health_raise_fault(qset_health_t *health,
     i = find_fault(health, id);
     if (i < QSET_HEALTH_MAX_FAULTS) {
         health->faults[i].critical = health->faults[i].critical || critical;
+        health->faults[i].clearing = false;
         return QSET_HEALTH_OK;
     }
     for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
@@ -418,10 +440,9 @@ qset_health_result_t qset_health_clear_fault(qset_health_t *health,
     }
 
     i = find_fault(health, id);
-    if (i < QSET_HEALTH_MAX_FAULTS) {
-        health->faults[i].in_use = false;
-        health->faults[i].critical = false;
-        health->faults[i].id = 0u;
+    if (i < QSET_HEALTH_MAX_FAULTS && !health->faults[i].clearing) {
+        health->faults[i].clearing = true;
+        health->faults[i].clear_since_ms = now_ms;
     }
     return QSET_HEALTH_OK;
 }
@@ -450,5 +471,18 @@ qset_health_result_t qset_health_get_fault_registry_full(const qset_health_t *he
         return QSET_HEALTH_INVALID_STATE;
     }
     *out_count = health->fault_registry_full;
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_get_active_fault_count(const qset_health_t *health,
+                                                        uint8_t *out_count)
+{
+    if (health == 0 || out_count == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    *out_count = health->active_fault_count;
     return QSET_HEALTH_OK;
 }

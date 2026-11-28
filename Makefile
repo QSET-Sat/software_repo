@@ -69,8 +69,17 @@ build/test_health: protocol/tests/test_health.c protocol/src/qset_health.c \
 	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_health.c \
 	    protocol/src/qset_health.c -o $@
 
-health-test: build/test_health
+# Saturation at 254 needs more registry slots than the default, so this test
+# builds the module with a larger QSET_HEALTH_MAX_FAULTS.
+build/test_health_fault_count: protocol/tests/test_health_fault_count.c \
+                               protocol/src/qset_health.c protocol/include/qset_health.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DQSET_HEALTH_MAX_FAULTS=300u -Iprotocol/include \
+	    protocol/tests/test_health_fault_count.c protocol/src/qset_health.c -o $@
+
+health-test: build/test_health build/test_health_fault_count
 	./build/test_health
+	./build/test_health_fault_count
 
 # Node configuration tests (run by make test):
 #   Tests 1-6  (node-test):        OBC, ADCS, COMMS, PAYLOAD, BATT, MPPT each

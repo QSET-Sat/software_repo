@@ -40,6 +40,16 @@ extern "C" {
 #define QSET_HEALTH_MAX_FAULTS 32u
 #endif
 
+/* A cleared fault stays counted until it has been clear this long.
+ * Provisional (deferred decision 10); override at build time. */
+#ifndef QSET_HEALTH_FAULT_CLEAR_STABILITY_MS
+#define QSET_HEALTH_FAULT_CLEAR_STABILITY_MS 5000u
+#endif
+
+/* The active-fault count saturates here. 0xFF is the wire value for
+ * "unavailable" and is never produced by this module. */
+#define QSET_HEALTH_ACTIVE_FAULT_COUNT_MAX 254u
+
 /* Heartbeats a missing node must send, without timing out again, before it
  * counts as present. Provisional (deferred decision 9); override at build
  * time. */
@@ -68,7 +78,10 @@ typedef enum {
 typedef struct {
     bool in_use;
     bool critical;
+    /* Cleared by the reporter, still counted until stable. */
+    bool clearing;
     uint16_t id;
+    uint64_t clear_since_ms;
 } qset_health_fault_slot_t;
 
 /* Inputs to the pure state-transition rule, qset_health_next_state. */
@@ -77,7 +90,7 @@ typedef struct {
     bool initialization_complete;
     bool stop_requested;
     bool safe_latched;
-    /* Any active fault or missing monitored node. */
+    /* The active-fault count is nonzero. */
     bool any_active_fault;
 } qset_health_transition_inputs_t;
 
@@ -107,6 +120,7 @@ typedef struct {
     bool initialized;
     uint8_t local_node;
     qset_can_node_state_t state;
+    uint8_t active_fault_count;
     uint64_t start_ms;
     uint64_t last_now_ms;
     uint64_t next_heartbeat_ms;
@@ -135,7 +149,7 @@ qset_health_result_t qset_health_init(qset_health_t *health,
  * 1. Stopping is terminal; a stop request enters it from any state.
  * 2. Safe while latched by a critical fault, from any other state.
  * 3. Starting until required initialization completes.
- * 4. Degraded while any fault is active or a monitored node is missing.
+ * 4. Degraded while the active-fault count is nonzero.
  * 5. Nominal otherwise.
  * Returns Starting for a null pointer. */
 qset_can_node_state_t qset_health_next_state(const qset_health_transition_inputs_t *inputs);
@@ -179,7 +193,8 @@ qset_health_result_t qset_health_initialization_complete(qset_health_t *health);
  * the next tick and is never left. INVALID_STATE before init. */
 qset_health_result_t qset_health_request_stopping(qset_health_t *health);
 
-/* Leaves Safe. Valid only in Safe with no critical fault active; otherwise
+/* Leaves Safe. Valid only in Safe with no critical fault counted, including
+ * one cleared but not yet stable; otherwise
  * INVALID_STATE and nothing changes. The next tick re-evaluates the state.
  * Nothing calls this in version 1: Safe is left by reset. A future command or
  * automatic policy may call it. */
@@ -194,9 +209,17 @@ qset_health_result_t qset_health_set_safe_entry(qset_health_t *health,
                                                 qset_health_safe_entry_fn_t fn,
                                                 void *context);
 
-/* Evaluates missing and recovered monitored nodes, then the node state, at
- * now_ms. Call periodically from the health task, well inside the heartbeat
- * period. Reports take effect on the state only here.
+/* Evaluates, at now_ms and in this order: missing and recovered monitored
+ * nodes, cleared faults that have become stable, the active-fault count, and
+ * the node state. Call periodically from the health task, well inside the
+ * heartbeat period. Reports take effect on the count and state only here.
+ *
+ * Active-fault count: the number of distinct currently active faults, not
+ * occurrences. Each registry fault counts once however often it is raised,
+ * and each missing monitored node counts once. A cleared fault leaves the
+ * count once it has been clear for QSET_HEALTH_FAULT_CLEAR_STABILITY_MS; a
+ * missing node leaves it when it recovers (its stability requirement is the
+ * recovery heartbeats). The count saturates at 254.
  * - Before QSET_HEALTH_STARTUP_GRACE_MS has passed since init, no node is
  *   declared missing. From then on the rules below apply, so a node silent
  *   through the whole grace period is missing as soon as it ends.
@@ -217,8 +240,9 @@ qset_health_result_t qset_health_get_peer(const qset_health_t *health,
                                           qset_health_peer_t *out_peer);
 
 /* Raises fault id. Raising an already active fault changes nothing, except
- * that raising it as critical makes it critical; it never becomes
- * recoverable again while active. A critical raise latches Safe.
+ * that raising it as critical makes it critical (it never becomes
+ * recoverable again while active), and raising a fault that is clearing
+ * cancels the clear. A critical raise latches Safe.
  * FULL when the registry has no free slot: the fault is not recorded and the
  * refusal is counted, but a critical raise still latches Safe.
  * INVALID_ARGUMENT for an unknown severity or a time earlier than a previous
@@ -228,18 +252,27 @@ qset_health_result_t qset_health_raise_fault(qset_health_t *health,
                                              qset_health_fault_severity_t severity,
                                              uint64_t now_ms);
 
-/* Clears fault id and frees its slot. Clearing a fault that is not active
- * returns OK and changes nothing. Clearing a critical fault does not leave
- * Safe; see qset_health_request_exit_safe. INVALID_ARGUMENT if now_ms is earlier than
+/* Clears fault id. It stays active and counted, and keeps its registry slot,
+ * until it has been clear for QSET_HEALTH_FAULT_CLEAR_STABILITY_MS with no
+ * new raise; qset_health_tick then removes it. Clearing a fault that is
+ * already clearing keeps the original clear time. Clearing a fault that is
+ * not active returns OK and changes nothing. Clearing a critical fault does
+ * not leave Safe; see qset_health_request_exit_safe. INVALID_ARGUMENT if now_ms is earlier than
  * a previous call; INVALID_STATE before init. */
 qset_health_result_t qset_health_clear_fault(qset_health_t *health,
                                              uint16_t id,
                                              uint64_t now_ms);
 
-/* Whether fault id is active. INVALID_STATE before init. */
+/* Whether fault id is active: raised, or cleared but not yet stable.
+ * INVALID_STATE before init. */
 qset_health_result_t qset_health_is_fault_active(const qset_health_t *health,
                                                  uint16_t id,
                                                  bool *out_active);
+
+/* Active-fault count as of the last tick, 0..254, for status telemetry.
+ * INVALID_STATE before init. */
+qset_health_result_t qset_health_get_active_fault_count(const qset_health_t *health,
+                                                        uint8_t *out_count);
 
 /* Number of raises refused because the registry was full. Saturates at
  * UINT32_MAX. INVALID_STATE before init. */
