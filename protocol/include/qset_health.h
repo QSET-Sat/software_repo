@@ -29,19 +29,38 @@ typedef enum {
     QSET_HEALTH_NO_DATA = -4
 } qset_health_result_t;
 
+/* What this node knows about one peer it monitors. */
+typedef struct {
+    bool monitored;
+    /* False until the first heartbeat; last_state and last_heard_ms are
+     * meaningful only when true. */
+    bool heard;
+    qset_can_node_state_t last_state;
+    uint64_t last_heard_ms;
+} qset_health_peer_t;
+
+/* Indexed by node ID; index 0 is unused. */
+#define QSET_HEALTH_PEER_SLOTS ((uint8_t)QSET_CAN_NODE_MPPT + 1u)
+
 /* Statically allocate and zero-initialize this handle, then call init.
  * Fields are private to qset_health.c. */
 typedef struct {
     bool initialized;
+    uint8_t local_node;
     qset_can_node_state_t state;
     uint64_t last_now_ms;
     uint64_t next_heartbeat_ms;
+    qset_health_peer_t peers[QSET_HEALTH_PEER_SLOTS];
 } qset_health_t;
 
-/* Initializes a zeroed handle at now_ms, normally right after successful CAN
- * initialization. The node starts in Starting and the first heartbeat is due
- * immediately. INVALID_STATE if already initialized. */
-qset_health_result_t qset_health_init(qset_health_t *health, uint64_t now_ms);
+/* Initializes a zeroed handle for local_node at now_ms, normally right after
+ * successful CAN initialization. The node starts in Starting and the first
+ * heartbeat is due immediately. When local_node is the OBC, every other
+ * registered node (every subsystem) is monitored. INVALID_ARGUMENT for an
+ * unregistered local_node; INVALID_STATE if already initialized. */
+qset_health_result_t qset_health_init(qset_health_t *health,
+                                      uint8_t local_node,
+                                      uint64_t now_ms);
 
 /* Current node state. INVALID_STATE before init. */
 qset_health_result_t qset_health_get_state(const qset_health_t *health,
@@ -57,6 +76,28 @@ qset_health_result_t qset_health_get_state(const qset_health_t *health,
 qset_health_result_t qset_health_take_heartbeat(qset_health_t *health,
                                                 uint64_t now_ms,
                                                 qset_can_node_state_t *out_state);
+
+/* Whether this node monitors node. INVALID_ARGUMENT for an unregistered
+ * node; INVALID_STATE before init. */
+qset_health_result_t qset_health_is_monitored(const qset_health_t *health,
+                                              uint8_t node,
+                                              bool *out_monitored);
+
+/* Records a valid decoded heartbeat from source_node. Heartbeats from
+ * registered nodes this node does not monitor, including itself, are ignored
+ * and return OK. INVALID_ARGUMENT for an unregistered source, an invalid
+ * state, or a time earlier than a previous call; a rejected call changes
+ * nothing. INVALID_STATE before init. */
+qset_health_result_t qset_health_heartbeat_received(qset_health_t *health,
+                                                    uint8_t source_node,
+                                                    qset_can_node_state_t state,
+                                                    uint64_t now_ms);
+
+/* Copies what is known about a monitored peer. INVALID_ARGUMENT for a node
+ * this node does not monitor; INVALID_STATE before init. */
+qset_health_result_t qset_health_get_peer(const qset_health_t *health,
+                                          uint8_t node,
+                                          qset_health_peer_t *out_peer);
 
 #ifdef __cplusplus
 }
