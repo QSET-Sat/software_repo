@@ -25,6 +25,9 @@ extern "C" {
  * pass without a heartbeat from it. */
 #define QSET_HEALTH_MISSED_HEARTBEATS 3u
 
+/* No monitored node is declared missing until this long after init. */
+#define QSET_HEALTH_STARTUP_GRACE_MS 10000u
+
 /* Heartbeats a missing node must send, without timing out again, before it
  * counts as present. Provisional (deferred decision 9); override at build
  * time. */
@@ -112,6 +115,9 @@ qset_health_result_t qset_health_heartbeat_received(qset_health_t *health,
 
 /* Evaluates missing and recovered monitored nodes at now_ms. Call
  * periodically from the health task, well inside the heartbeat period.
+ * - Before QSET_HEALTH_STARTUP_GRACE_MS has passed since init, no node is
+ *   declared missing. From then on the rules below apply, so a node silent
+ *   through the whole grace period is missing as soon as it ends.
  * - A present node becomes missing when more than QSET_HEALTH_MISSED_HEARTBEATS
  *   periods have passed since its last heartbeat, or since init if it has
  *   never been heard.

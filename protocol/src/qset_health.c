@@ -188,6 +188,9 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
     if (result != QSET_HEALTH_OK) {
         return result;
     }
+    if (now_ms - health->start_ms < QSET_HEALTH_STARTUP_GRACE_MS) {
+        return QSET_HEALTH_OK;
+    }
 
     for (node = (uint8_t)QSET_CAN_NODE_OBC; node <= (uint8_t)QSET_CAN_NODE_MPPT; node++) {
         qset_health_peer_t *peer = &health->peers[node];
