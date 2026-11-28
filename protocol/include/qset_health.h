@@ -7,7 +7,14 @@
  * backwards. The module never builds CAN frames; the caller encodes and
  * sends them with the qset_can_* codecs and transport.
  *
- * One health-manager task owns the handle; callers serialize all access. */
+ * Central ownership: the handle is the single owner of this node's published
+ * state and its active-fault registry. Nothing outside this module writes
+ * either one; other code reports events (faults, heartbeats, ...) through
+ * these calls and reads the results back.
+ *
+ * One health-manager task owns the handle; callers serialize all access.
+ * Reports from other tasks are forwarded to the health task, for example
+ * through a queue, or wrapped in the caller's own lock. */
 
 #include "qset_can.h"
 
@@ -28,6 +35,11 @@ extern "C" {
 /* No monitored node is declared missing until this long after init. */
 #define QSET_HEALTH_STARTUP_GRACE_MS 10000u
 
+/* Capacity of the active-fault registry. Override at build time. */
+#ifndef QSET_HEALTH_MAX_FAULTS
+#define QSET_HEALTH_MAX_FAULTS 32u
+#endif
+
 /* Heartbeats a missing node must send, without timing out again, before it
  * counts as present. Provisional (deferred decision 9); override at build
  * time. */
@@ -40,8 +52,16 @@ typedef enum {
     QSET_HEALTH_NULL_POINTER = -1,
     QSET_HEALTH_INVALID_ARGUMENT = -2,
     QSET_HEALTH_INVALID_STATE = -3,
-    QSET_HEALTH_NO_DATA = -4
+    QSET_HEALTH_NO_DATA = -4,
+    QSET_HEALTH_FULL = -5
 } qset_health_result_t;
+
+/* One active fault. Fault IDs are assigned by the firmware; every uint16_t
+ * value is allowed. */
+typedef struct {
+    bool in_use;
+    uint16_t id;
+} qset_health_fault_slot_t;
 
 /* What this node knows about one peer it monitors. */
 typedef struct {
@@ -70,6 +90,9 @@ typedef struct {
     uint64_t last_now_ms;
     uint64_t next_heartbeat_ms;
     qset_health_peer_t peers[QSET_HEALTH_PEER_SLOTS];
+    qset_health_fault_slot_t faults[QSET_HEALTH_MAX_FAULTS];
+    /* Raises refused because the registry was full; saturates. */
+    uint32_t fault_registry_full;
 } qset_health_t;
 
 /* Initializes a zeroed handle for local_node at now_ms, normally right after
@@ -133,6 +156,31 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms);
 qset_health_result_t qset_health_get_peer(const qset_health_t *health,
                                           uint8_t node,
                                           qset_health_peer_t *out_peer);
+
+/* Raises fault id. Raising an already active fault changes nothing. FULL
+ * when the registry has no free slot: the fault is not recorded and the
+ * refusal is counted. INVALID_ARGUMENT if now_ms is earlier than a previous
+ * call; INVALID_STATE before init. A rejected call changes nothing else. */
+qset_health_result_t qset_health_raise_fault(qset_health_t *health,
+                                             uint16_t id,
+                                             uint64_t now_ms);
+
+/* Clears fault id and frees its slot. Clearing a fault that is not active
+ * returns OK and changes nothing. INVALID_ARGUMENT if now_ms is earlier than
+ * a previous call; INVALID_STATE before init. */
+qset_health_result_t qset_health_clear_fault(qset_health_t *health,
+                                             uint16_t id,
+                                             uint64_t now_ms);
+
+/* Whether fault id is active. INVALID_STATE before init. */
+qset_health_result_t qset_health_is_fault_active(const qset_health_t *health,
+                                                 uint16_t id,
+                                                 bool *out_active);
+
+/* Number of raises refused because the registry was full. Saturates at
+ * UINT32_MAX. INVALID_STATE before init. */
+qset_health_result_t qset_health_get_fault_registry_full(const qset_health_t *health,
+                                                         uint32_t *out_count);
 
 #ifdef __cplusplus
 }

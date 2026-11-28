@@ -29,7 +29,8 @@ sensor message is not a QSET production message.
   millisecond clock, with no RTOS or hardware calls. The OBC monitors every
   subsystem and every subsystem monitors the OBC, recording each monitored
   node's latest heartbeat. Three missed heartbeats declare a node missing,
-  after a ten-second startup grace period, and it recovers after a provisional three good heartbeats.
+  after a ten-second startup grace period, and it recovers after a provisional three good heartbeats. The health manager is the single
+  owner of the node state and of a fixed-size active-fault registry.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).

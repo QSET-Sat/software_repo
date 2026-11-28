@@ -214,3 +214,103 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
     }
     return QSET_HEALTH_OK;
 }
+
+/* Index of active fault id, or QSET_HEALTH_MAX_FAULTS when it is not active. */
+static uint32_t find_fault(const qset_health_t *health, uint16_t id)
+{
+    uint32_t i;
+
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        if (health->faults[i].in_use && health->faults[i].id == id) {
+            return i;
+        }
+    }
+    return QSET_HEALTH_MAX_FAULTS;
+}
+
+qset_health_result_t qset_health_raise_fault(qset_health_t *health,
+                                             uint16_t id,
+                                             uint64_t now_ms)
+{
+    qset_health_result_t result;
+    uint32_t i;
+
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    result = advance_time(health, now_ms);
+    if (result != QSET_HEALTH_OK) {
+        return result;
+    }
+    if (find_fault(health, id) < QSET_HEALTH_MAX_FAULTS) {
+        return QSET_HEALTH_OK;
+    }
+
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        if (!health->faults[i].in_use) {
+            health->faults[i].in_use = true;
+            health->faults[i].id = id;
+            return QSET_HEALTH_OK;
+        }
+    }
+    if (health->fault_registry_full < UINT32_MAX) {
+        health->fault_registry_full++;
+    }
+    return QSET_HEALTH_FULL;
+}
+
+qset_health_result_t qset_health_clear_fault(qset_health_t *health,
+                                             uint16_t id,
+                                             uint64_t now_ms)
+{
+    qset_health_result_t result;
+    uint32_t i;
+
+    if (health == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    result = advance_time(health, now_ms);
+    if (result != QSET_HEALTH_OK) {
+        return result;
+    }
+
+    i = find_fault(health, id);
+    if (i < QSET_HEALTH_MAX_FAULTS) {
+        health->faults[i].in_use = false;
+        health->faults[i].id = 0u;
+    }
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_is_fault_active(const qset_health_t *health,
+                                                 uint16_t id,
+                                                 bool *out_active)
+{
+    if (health == 0 || out_active == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    *out_active = find_fault(health, id) < QSET_HEALTH_MAX_FAULTS;
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_get_fault_registry_full(const qset_health_t *health,
+                                                         uint32_t *out_count)
+{
+    if (health == 0 || out_count == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    *out_count = health->fault_registry_full;
+    return QSET_HEALTH_OK;
+}

@@ -554,6 +554,138 @@ static void test_long_gap_without_tick_restarts_recovery(void)
     assert(is_missing(&health, QSET_CAN_NODE_BATT));
 }
 
+static bool fault_active(const qset_health_t *health, uint16_t id)
+{
+    bool active;
+    assert(qset_health_is_fault_active(health, id, &active) == QSET_HEALTH_OK);
+    return active;
+}
+
+static void test_fault_raise_and_clear(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(!fault_active(&health, 7u));
+
+    assert(qset_health_raise_fault(&health, 7u, 100u) == QSET_HEALTH_OK);
+    assert(fault_active(&health, 7u));
+    /* Other IDs are independent; 0 and 0xFFFF are ordinary IDs. */
+    assert(!fault_active(&health, 8u));
+    assert(qset_health_raise_fault(&health, 0u, 100u) == QSET_HEALTH_OK);
+    assert(qset_health_raise_fault(&health, 0xffffu, 100u) == QSET_HEALTH_OK);
+    assert(fault_active(&health, 0u));
+    assert(fault_active(&health, 0xffffu));
+
+    assert(qset_health_clear_fault(&health, 7u, 200u) == QSET_HEALTH_OK);
+    assert(!fault_active(&health, 7u));
+    assert(fault_active(&health, 0u));
+    assert(fault_active(&health, 0xffffu));
+}
+
+static void test_fault_repeats_and_unknown_clears(void)
+{
+    qset_health_t health = {0};
+    uint32_t i;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* Raising the same fault many times uses one slot. */
+    for (i = 0u; i < 3u * QSET_HEALTH_MAX_FAULTS; i++) {
+        assert(qset_health_raise_fault(&health, 42u, 0u) == QSET_HEALTH_OK);
+    }
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS - 1u; i++) {
+        assert(qset_health_raise_fault(&health, (uint16_t)(1000u + i), 0u) == QSET_HEALTH_OK);
+    }
+    /* One clear removes it, however often it was raised. */
+    assert(qset_health_clear_fault(&health, 42u, 0u) == QSET_HEALTH_OK);
+    assert(!fault_active(&health, 42u));
+
+    /* Clearing a fault that is not active is harmless. */
+    assert(qset_health_clear_fault(&health, 42u, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_clear_fault(&health, 999u, 0u) == QSET_HEALTH_OK);
+    assert(fault_active(&health, 1000u));
+}
+
+static void test_fault_registry_full(void)
+{
+    qset_health_t health = {0};
+    uint32_t refused = 99u;
+    uint32_t i;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        assert(qset_health_raise_fault(&health, (uint16_t)i, 0u) == QSET_HEALTH_OK);
+    }
+    assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_OK);
+    assert(refused == 0u);
+
+    /* A new fault is refused and counted; an active one still raises fine. */
+    assert(qset_health_raise_fault(&health, 500u, 0u) == QSET_HEALTH_FULL);
+    assert(qset_health_raise_fault(&health, 501u, 0u) == QSET_HEALTH_FULL);
+    assert(!fault_active(&health, 500u));
+    assert(qset_health_raise_fault(&health, 3u, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_OK);
+    assert(refused == 2u);
+
+    /* A cleared slot is reused. */
+    assert(qset_health_clear_fault(&health, 3u, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_raise_fault(&health, 500u, 0u) == QSET_HEALTH_OK);
+    assert(fault_active(&health, 500u));
+
+    /* The refusal counter saturates. */
+    health.fault_registry_full = UINT32_MAX;
+    assert(qset_health_raise_fault(&health, 502u, 0u) == QSET_HEALTH_FULL);
+    assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_OK);
+    assert(refused == UINT32_MAX);
+}
+
+static void test_fault_argument_checks(void)
+{
+    qset_health_t health = {0};
+    bool active = true;
+    uint32_t refused = 99u;
+
+    assert(qset_health_raise_fault(0, 1u, 0u) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_clear_fault(0, 1u, 0u) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_is_fault_active(0, 1u, &active) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_get_fault_registry_full(0, &refused) == QSET_HEALTH_NULL_POINTER);
+
+    assert(qset_health_raise_fault(&health, 1u, 0u) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_clear_fault(&health, 1u, 0u) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_is_fault_active(&health, 1u, &active) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_get_fault_registry_full(&health, &refused) == QSET_HEALTH_INVALID_STATE);
+    assert(active && refused == 99u);
+
+    assert(qset_health_init(&health, OBC, 1000u) == QSET_HEALTH_OK);
+    assert(qset_health_is_fault_active(&health, 1u, 0) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_get_fault_registry_full(&health, 0) == QSET_HEALTH_NULL_POINTER);
+
+    /* A time in the past is rejected and changes nothing. */
+    assert(qset_health_raise_fault(&health, 1u, 999u) == QSET_HEALTH_INVALID_ARGUMENT);
+    assert(!fault_active(&health, 1u));
+    assert(qset_health_raise_fault(&health, 1u, 1000u) == QSET_HEALTH_OK);
+    assert(qset_health_clear_fault(&health, 1u, 999u) == QSET_HEALTH_INVALID_ARGUMENT);
+    assert(fault_active(&health, 1u));
+}
+
+static void test_state_is_owned_by_the_handle(void)
+{
+    qset_health_t health = {0};
+    qset_can_node_state_t state;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* Fault reports and heartbeats are recorded but do not change the state
+     * by themselves; only the health manager's own rules will. */
+    assert(qset_health_raise_fault(&health, 1u, 0u) == QSET_HEALTH_OK);
+    beat(&health, QSET_CAN_NODE_ADCS, 0u);
+    tick(&health, 0u);
+    assert(qset_health_get_state(&health, &state) == QSET_HEALTH_OK);
+    assert(state == QSET_CAN_NODE_STATE_STARTING);
+    /* The heartbeat publishes that same state. */
+    assert(qset_health_take_heartbeat(&health, 0u, &state) == QSET_HEALTH_OK);
+    assert(state == QSET_CAN_NODE_STATE_STARTING);
+}
+
 static void test_tick_argument_checks(void)
 {
     qset_health_t health = {0};
@@ -607,6 +739,11 @@ int main(void)
     test_recovery_restarts_after_another_timeout();
     test_long_gap_without_tick_restarts_recovery();
     test_tick_argument_checks();
+    test_fault_raise_and_clear();
+    test_fault_repeats_and_unknown_clears();
+    test_fault_registry_full();
+    test_fault_argument_checks();
+    test_state_is_owned_by_the_handle();
     puts("Portable C health manager: passed");
     return 0;
 }
