@@ -6,6 +6,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pedantic -O2
 TRANSPORT_SOURCES := protocol/src/qset_can_transport.c protocol/src/qset_can_mock.c
 # The RX path reads QSET_LOCAL_NODE_ID, so it is compiled once per node.
 RX_SOURCES := protocol/src/qset_can_rx.c
+TX_SOURCES := protocol/src/qset_can_tx.c
 
 # Firmware targets select their node at build time: make node-config NODE=<name>
 # where <name> is one of NODES below (e.g. NODE=ADCS).
@@ -13,7 +14,7 @@ RX_SOURCES := protocol/src/qset_can_rx.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test node-config node-test node-test-reject rx-test clean
+.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test node-config node-test node-test-reject rx-test clean
 
 all: $(RUST_STATICLIB)
 
@@ -64,6 +65,17 @@ build/test_can_transport: protocol/tests/test_can_transport.c $(TRANSPORT_SOURCE
 
 transport-test: build/test_can_transport
 	./build/test_can_transport
+
+# The scheduler is independent of Rust, local node selection, and FreeRTOS.
+build/test_can_tx: protocol/tests/test_can_tx.c $(TX_SOURCES) $(TRANSPORT_SOURCES) \
+                   protocol/include/qset_can_tx.h protocol/include/qset_can_transport.h \
+                   protocol/include/qset_can_mock.h protocol/include/qset_can.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_can_tx.c \
+	    $(TX_SOURCES) $(TRANSPORT_SOURCES) -o $@
+
+tx-test: build/test_can_tx
+	./build/test_can_tx
 
 # Node configuration tests (run by make test):
 #   Tests 1-6  (node-test):        OBC, ADCS, COMMS, PAYLOAD, BATT, MPPT each
@@ -141,7 +153,7 @@ rx-test: $(RUST_STATICLIB)
 	    ./build/node/$$n/test_can_rx || exit 1; \
 	done
 
-test: rust-test rust-check-no-std c-test transport-test node-test node-test-reject rx-test
+test: rust-test rust-check-no-std c-test transport-test tx-test node-test node-test-reject rx-test
 
 clean:
 	cargo clean --manifest-path $(RUST_MANIFEST)

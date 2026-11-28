@@ -223,6 +223,15 @@ TX:
 - Queue-full returns an immediate error and increments a counter.
 - One TX task owns normal controller transmission.
 - Pending frames select the lowest CAN ID first; equal IDs retain FIFO order.
+- The portable scheduler uses caller-owned storage and caller serialization.
+  One owner polls at most one frame per call. Controller acceptance removes
+  the frame; every transport error retains all pending frames and is returned
+  to the owner. A later poll selects priority again, including new arrivals.
+  There are no internal retry loops or automatic recovery requests.
+- Enqueue is independent of controller state and may accept frames before
+  controller init, while stopped, during bus-off, or while recovering, up to
+  capacity. This does not authorize controller submission in those states.
+- Poll success means accepted by the controller interface, not delivered.
 - A request is delivered only when its correlated response is received.
 
 Initial acceptance filters:
@@ -238,7 +247,8 @@ Initial acceptance filters:
 - Warning, error-passive, controller overrun, and RTOS queue-overflow events are
   counted separately.
 - Communication continues while the controller permits it.
-- Bus-off stops TX submissions and places the node in Degraded state.
+- Bus-off stops submissions to the controller and places the node in Degraded
+  state. The portable TX scheduler may still accept frames into bounded storage.
 - The C adapter performs controlled reset and reinitialization after a
   configurable delay.
 - A bounded set of fast attempts is followed by slower persistent attempts.
