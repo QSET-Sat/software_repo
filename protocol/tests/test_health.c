@@ -1609,6 +1609,182 @@ static void test_task_checkin_argument_checks(void)
     assert(!qset_health_watchdog_may_service(&health, 1501u));
 }
 
+/* ---- Unsolicited status ---- */
+
+static qset_health_result_t take_status(qset_health_t *health, uint64_t now_ms,
+                                        qset_health_status_t *out_status)
+{
+    return qset_health_take_unsolicited_status(health, now_ms, out_status);
+}
+
+static void expect_status(qset_health_t *health, uint64_t now_ms, qset_can_node_state_t state)
+{
+    qset_health_status_t status;
+    assert(take_status(health, now_ms, &status) == QSET_HEALTH_OK);
+    assert(status.state == state);
+    assert(take_status(health, now_ms, &status) == QSET_HEALTH_NO_DATA);
+}
+
+static void test_no_unsolicited_status_without_change(void)
+{
+    qset_health_t health = {0};
+    qset_health_status_t status;
+    uint64_t now;
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    /* The initial Starting state is not a change. */
+    assert(take_status(&health, 0u, &status) == QSET_HEALTH_NO_DATA);
+    for (now = 0u; now < 5000u; now += 100u) {
+        tick(&health, now);
+        assert(take_status(&health, now, &status) == QSET_HEALTH_NO_DATA);
+    }
+}
+
+static void test_state_change_sends_one_status(void)
+{
+    qset_health_t health = {0};
+    qset_health_status_t status = {ST_SAFE, 77u, 77u};
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_initialization_complete(&health) == QSET_HEALTH_OK);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 2500u);
+    tick(&health, 2500u);
+    assert(state_of(&health) == ST_DEGRADED);
+
+    /* One status, with the new state, the uptime when taken, and the count. */
+    assert(take_status(&health, 3700u, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_DEGRADED);
+    assert(status.uptime_s == 3u);
+    assert(status.active_fault_count == 1u);
+
+    /* Only once; the output is untouched when nothing is due. */
+    status = (qset_health_status_t){ST_SAFE, 77u, 77u};
+    assert(take_status(&health, 3700u, &status) == QSET_HEALTH_NO_DATA);
+    assert(status.state == ST_SAFE && status.uptime_s == 77u && status.active_fault_count == 77u);
+    tick(&health, 4000u);
+    assert(take_status(&health, 4000u, &status) == QSET_HEALTH_NO_DATA);
+}
+
+static void test_every_transition_sends_status(void)
+{
+    qset_health_t health = {0};
+
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_initialization_complete(&health) == QSET_HEALTH_OK);
+    tick(&health, 0u);
+    expect_status(&health, 0u, ST_NOMINAL);
+
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 100u);
+    tick(&health, 100u);
+    expect_status(&health, 100u, ST_DEGRADED);
+
+    clear_fault(&health, 1u, 200u);
+    tick(&health, 200u + STABLE);
+    expect_status(&health, 200u + STABLE, ST_NOMINAL);
+
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_CRITICAL, 6000u);
+    tick(&health, 6000u);
+    expect_status(&health, 6000u, ST_SAFE);
+
+    assert(qset_health_request_stopping(&health) == QSET_HEALTH_OK);
+    tick(&health, 6100u);
+    expect_status(&health, 6100u, ST_STOPPING);
+}
+
+static void test_changes_before_take_send_latest_state(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    start_nominal(&health);
+    assert(take_status(&health, 0u, &status) == QSET_HEALTH_OK);
+
+    /* Nominal -> Degraded -> Safe before anything is taken: one status. */
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 100u);
+    tick(&health, 100u);
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_CRITICAL, 200u);
+    tick(&health, 200u);
+    expect_status(&health, 300u, ST_SAFE);
+}
+
+static void test_change_and_back_still_sends(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    start_nominal(&health);
+    assert(take_status(&health, 0u, &status) == QSET_HEALTH_OK);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 100u);
+    tick(&health, 100u);
+    clear_fault(&health, 1u, 100u);
+    tick(&health, 100u + STABLE);
+    assert(state_of(&health) == ST_NOMINAL);
+    /* Back where it started, but it did change: one status is still sent. */
+    assert(take_status(&health, 100u + STABLE, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_NOMINAL);
+    assert(status.active_fault_count == 0u);
+}
+
+static void test_count_change_without_state_change_sends_nothing(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    start_nominal(&health);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 100u);
+    tick(&health, 100u);
+    expect_status(&health, 100u, ST_DEGRADED);
+    /* Still Degraded with more faults: no new status. */
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_RECOVERABLE, 200u);
+    raise_fault(&health, 3u, QSET_HEALTH_FAULT_RECOVERABLE, 200u);
+    tick(&health, 200u);
+    assert(count_of(&health) == 3u);
+    assert(take_status(&health, 200u, &status) == QSET_HEALTH_NO_DATA);
+}
+
+static void test_get_status_snapshot(void)
+{
+    qset_health_t health = {0};
+    qset_health_status_t status = {ST_SAFE, 77u, 77u};
+
+    assert(qset_health_get_status(0, 0u, &status) == QSET_HEALTH_NULL_POINTER);
+    assert(qset_health_get_status(&health, 0u, &status) == QSET_HEALTH_INVALID_STATE);
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_get_status(&health, 0u, 0) == QSET_HEALTH_NULL_POINTER);
+
+    assert(qset_health_get_status(&health, 0u, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_STARTING && status.uptime_s == 0u &&
+           status.active_fault_count == 0u);
+
+    assert(qset_health_initialization_complete(&health) == QSET_HEALTH_OK);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 1000u);
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_RECOVERABLE, 1000u);
+    tick(&health, 1000u);
+    assert(qset_health_get_status(&health, 4200u, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_DEGRADED && status.uptime_s == 4u &&
+           status.active_fault_count == 2u);
+
+    /* Reading the snapshot does not consume the unsolicited status. */
+    expect_status(&health, 4200u, ST_DEGRADED);
+    /* A time in the past is rejected. */
+    assert(qset_health_get_status(&health, 4199u, &status) == QSET_HEALTH_INVALID_ARGUMENT);
+}
+
+static void test_unsolicited_status_argument_checks(void)
+{
+    qset_health_t health = {0};
+    qset_health_status_t status;
+
+    assert(take_status(0, 0u, &status) == QSET_HEALTH_NULL_POINTER);
+    assert(take_status(&health, 0u, &status) == QSET_HEALTH_INVALID_STATE);
+    start_nominal(&health);
+    assert(take_status(&health, 0u, 0) == QSET_HEALTH_NULL_POINTER);
+    tick(&health, 500u);
+    /* A time in the past is rejected and the status stays due. */
+    assert(take_status(&health, 499u, &status) == QSET_HEALTH_INVALID_ARGUMENT);
+    expect_status(&health, 500u, ST_NOMINAL);
+}
+
 int main(void)
 {
     test_init_and_argument_checks();
@@ -1679,6 +1855,14 @@ int main(void)
     test_stall_during_recovery_restarts_it();
     test_task_registration();
     test_task_checkin_argument_checks();
+    test_no_unsolicited_status_without_change();
+    test_state_change_sends_one_status();
+    test_every_transition_sends_status();
+    test_changes_before_take_send_latest_state();
+    test_change_and_back_still_sends();
+    test_count_change_without_state_change_sends_nothing();
+    test_get_status_snapshot();
+    test_unsolicited_status_argument_checks();
     puts("Portable C health manager: passed");
     return 0;
 }

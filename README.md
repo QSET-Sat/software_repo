@@ -38,7 +38,8 @@ sensor message is not a QSET production message.
   saturates at 254. Uptime is whole monotonic seconds since reset, wrapping
   modulo 2^32. Registered tasks check in; the health manager
   permits watchdog service only while every critical task is on time, and
-  never touches watchdog hardware itself.
+  never touches watchdog hardware itself. A state change makes one
+  unsolicited status snapshot due.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).

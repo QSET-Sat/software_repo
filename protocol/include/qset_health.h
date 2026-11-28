@@ -107,6 +107,16 @@ typedef struct {
     uint64_t clear_since_ms;
 } qset_health_task_slot_t;
 
+/* Snapshot for node-status telemetry. The caller adds the sequence (0 for
+ * unsolicited) and encodes it with the node-status codec. */
+typedef struct {
+    qset_can_node_state_t state;
+    /* Whole seconds since reset, wrapping modulo 2^32. */
+    uint32_t uptime_s;
+    /* Distinct active faults, 0..254. */
+    uint8_t active_fault_count;
+} qset_health_status_t;
+
 /* Inputs to the pure state-transition rule, qset_health_next_state. */
 typedef struct {
     qset_can_node_state_t current;
@@ -147,6 +157,8 @@ typedef struct {
     uint64_t start_ms;
     uint64_t last_now_ms;
     uint64_t next_heartbeat_ms;
+    /* The state changed since the last unsolicited status was taken. */
+    bool status_pending;
     bool initialization_complete;
     bool stop_requested;
     bool safe_latched;
@@ -333,6 +345,25 @@ qset_health_result_t qset_health_task_checkin(qset_health_t *health,
  * a null or uninitialized handle or a time earlier than a previous call.
  * Does not change the handle. */
 bool qset_health_watchdog_may_service(const qset_health_t *health, uint64_t now_ms);
+
+/* Status snapshot at now_ms: the state and active-fault count as of the last
+ * tick, and the uptime at now_ms. For answering status requests.
+ * INVALID_ARGUMENT if now_ms is earlier than a previous call; INVALID_STATE
+ * before init. Does not change the handle. */
+qset_health_result_t qset_health_get_status(const qset_health_t *health,
+                                            uint64_t now_ms,
+                                            qset_health_status_t *out_status);
+
+/* OK with a snapshot when an unsolicited status (sequence 0) should be sent,
+ * NO_DATA otherwise; out_status is written only on OK. One becomes due when a
+ * tick changes the node state; taking it clears it. Several changes before it
+ * is taken produce one status with the latest state, including when the state
+ * has changed back. The initial Starting state and fault-count changes without
+ * a state change do not make one due. INVALID_ARGUMENT if now_ms is earlier
+ * than a previous call; INVALID_STATE before init. */
+qset_health_result_t qset_health_take_unsolicited_status(qset_health_t *health,
+                                                         uint64_t now_ms,
+                                                         qset_health_status_t *out_status);
 
 /* Active-fault count as of the last tick, 0..254, for status telemetry.
  * INVALID_STATE before init. */

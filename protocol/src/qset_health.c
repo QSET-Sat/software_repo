@@ -339,6 +339,9 @@ qset_health_result_t qset_health_tick(qset_health_t *health, uint64_t now_ms)
 
     previous = health->state;
     health->state = qset_health_next_state(&inputs);
+    if (health->state != previous) {
+        health->status_pending = true;
+    }
     if (health->state == QSET_CAN_NODE_STATE_SAFE && previous != QSET_CAN_NODE_STATE_SAFE &&
         health->safe_entry != 0) {
         health->safe_entry(health->safe_context);
@@ -618,4 +621,54 @@ bool qset_health_watchdog_may_service(const qset_health_t *health, uint64_t now_
         }
     }
     return true;
+}
+
+static void fill_status(const qset_health_t *health, uint64_t now_ms,
+                        qset_health_status_t *out_status)
+{
+    out_status->state = health->state;
+    /* Truncation to 32 bits is the specified wrap modulo 2^32. */
+    out_status->uptime_s = (uint32_t)(now_ms / 1000u);
+    out_status->active_fault_count = health->active_fault_count;
+}
+
+qset_health_result_t qset_health_get_status(const qset_health_t *health,
+                                            uint64_t now_ms,
+                                            qset_health_status_t *out_status)
+{
+    if (health == 0 || out_status == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    if (now_ms < health->last_now_ms) {
+        return QSET_HEALTH_INVALID_ARGUMENT;
+    }
+    fill_status(health, now_ms, out_status);
+    return QSET_HEALTH_OK;
+}
+
+qset_health_result_t qset_health_take_unsolicited_status(qset_health_t *health,
+                                                         uint64_t now_ms,
+                                                         qset_health_status_t *out_status)
+{
+    qset_health_result_t result;
+
+    if (health == 0 || out_status == 0) {
+        return QSET_HEALTH_NULL_POINTER;
+    }
+    if (!health->initialized) {
+        return QSET_HEALTH_INVALID_STATE;
+    }
+    result = advance_time(health, now_ms);
+    if (result != QSET_HEALTH_OK) {
+        return result;
+    }
+    if (!health->status_pending) {
+        return QSET_HEALTH_NO_DATA;
+    }
+    health->status_pending = false;
+    fill_status(health, now_ms, out_status);
+    return QSET_HEALTH_OK;
 }
