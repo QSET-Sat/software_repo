@@ -632,6 +632,18 @@ static void fill_status(const qset_health_t *health, uint64_t now_ms,
     out_status->active_fault_count = health->active_fault_count;
 }
 
+/* The whole coalescing policy: send a pending status unless one was sent less
+ * than QSET_HEALTH_STATUS_MIN_GAP_MS ago. Change this function alone to change
+ * the policy. */
+static bool status_send_due(const qset_health_t *health, uint64_t now_ms)
+{
+    if (!health->status_pending) {
+        return false;
+    }
+    return !health->status_sent ||
+           now_ms - health->last_status_ms >= QSET_HEALTH_STATUS_MIN_GAP_MS;
+}
+
 qset_health_result_t qset_health_get_status(const qset_health_t *health,
                                             uint64_t now_ms,
                                             qset_health_status_t *out_status)
@@ -665,10 +677,12 @@ qset_health_result_t qset_health_take_unsolicited_status(qset_health_t *health,
     if (result != QSET_HEALTH_OK) {
         return result;
     }
-    if (!health->status_pending) {
+    if (!status_send_due(health, now_ms)) {
         return QSET_HEALTH_NO_DATA;
     }
     health->status_pending = false;
+    health->status_sent = true;
+    health->last_status_ms = now_ms;
     fill_status(health, now_ms, out_status);
     return QSET_HEALTH_OK;
 }

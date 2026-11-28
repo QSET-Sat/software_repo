@@ -39,7 +39,8 @@ sensor message is not a QSET production message.
   modulo 2^32. Registered tasks check in; the health manager
   permits watchdog service only while every critical task is on time, and
   never touches watchdog hardware itself. A state change makes one
-  unsolicited status snapshot due.
+  unsolicited status snapshot due, and rapid changes are coalesced into at
+  most one status per provisional 200 ms gap, reporting the latest state.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).

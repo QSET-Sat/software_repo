@@ -59,6 +59,13 @@ extern "C" {
  * "unavailable" and is never produced by this module. */
 #define QSET_HEALTH_ACTIVE_FAULT_COUNT_MAX 254u
 
+/* Minimum time between unsolicited status reports. State changes inside the
+ * gap are coalesced into one report of the latest state. Provisional;
+ * override at build time. */
+#ifndef QSET_HEALTH_STATUS_MIN_GAP_MS
+#define QSET_HEALTH_STATUS_MIN_GAP_MS 200u
+#endif
+
 /* Heartbeats a missing node must send, without timing out again, before it
  * counts as present. Provisional (deferred decision 9); override at build
  * time. */
@@ -159,6 +166,8 @@ typedef struct {
     uint64_t next_heartbeat_ms;
     /* The state changed since the last unsolicited status was taken. */
     bool status_pending;
+    bool status_sent;
+    uint64_t last_status_ms;
     bool initialization_complete;
     bool stop_requested;
     bool safe_latched;
@@ -355,10 +364,12 @@ qset_health_result_t qset_health_get_status(const qset_health_t *health,
                                             qset_health_status_t *out_status);
 
 /* OK with a snapshot when an unsolicited status (sequence 0) should be sent,
- * NO_DATA otherwise; out_status is written only on OK. One becomes due when a
- * tick changes the node state; taking it clears it. Several changes before it
- * is taken produce one status with the latest state, including when the state
- * has changed back. The initial Starting state and fault-count changes without
+ * NO_DATA otherwise; out_status is written only on OK. One becomes pending
+ * when a tick changes the node state; taking it clears it.
+ * Coalescing: a pending status is sent at once if none was sent in the last
+ * QSET_HEALTH_STATUS_MIN_GAP_MS, otherwise it waits until the gap has passed.
+ * Every change before it is sent is coalesced into one status with the latest
+ * state, including when the state has changed back. The initial Starting state and fault-count changes without
  * a state change do not make one due. INVALID_ARGUMENT if now_ms is earlier
  * than a previous call; INVALID_STATE before init. */
 qset_health_result_t qset_health_take_unsolicited_status(qset_health_t *health,

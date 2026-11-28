@@ -1674,21 +1674,22 @@ static void test_every_transition_sends_status(void)
     tick(&health, 0u);
     expect_status(&health, 0u, ST_NOMINAL);
 
-    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 100u);
-    tick(&health, 100u);
-    expect_status(&health, 100u, ST_DEGRADED);
+    /* Changes are spaced past the minimum gap, so none is coalesced. */
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 300u);
+    tick(&health, 300u);
+    expect_status(&health, 300u, ST_DEGRADED);
 
-    clear_fault(&health, 1u, 200u);
-    tick(&health, 200u + STABLE);
-    expect_status(&health, 200u + STABLE, ST_NOMINAL);
+    clear_fault(&health, 1u, 400u);
+    tick(&health, 400u + STABLE);
+    expect_status(&health, 400u + STABLE, ST_NOMINAL);
 
     raise_fault(&health, 2u, QSET_HEALTH_FAULT_CRITICAL, 6000u);
     tick(&health, 6000u);
     expect_status(&health, 6000u, ST_SAFE);
 
     assert(qset_health_request_stopping(&health) == QSET_HEALTH_OK);
-    tick(&health, 6100u);
-    expect_status(&health, 6100u, ST_STOPPING);
+    tick(&health, 6300u);
+    expect_status(&health, 6300u, ST_STOPPING);
 }
 
 static void test_changes_before_take_send_latest_state(void)
@@ -1785,6 +1786,142 @@ static void test_unsolicited_status_argument_checks(void)
     expect_status(&health, 500u, ST_NOMINAL);
 }
 
+/* ---- Coalescing ---- */
+
+#define GAP ((uint64_t)QSET_HEALTH_STATUS_MIN_GAP_MS)
+
+static void test_first_status_is_not_delayed(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    assert(GAP == 200u);
+    start_nominal(&health);
+    /* No status has been sent yet, so the first goes at once. */
+    assert(take_status(&health, 0u, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_NOMINAL);
+}
+
+static void test_change_inside_gap_waits_for_gap(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    start_nominal(&health);
+    assert(take_status(&health, 1000u, &status) == QSET_HEALTH_OK);
+
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 1050u);
+    tick(&health, 1050u);
+    /* Held until GAP after the last status sent, not after the change. */
+    assert(take_status(&health, 1050u, &status) == QSET_HEALTH_NO_DATA);
+    assert(take_status(&health, 1000u + GAP - 1u, &status) == QSET_HEALTH_NO_DATA);
+    assert(take_status(&health, 1000u + GAP, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_DEGRADED);
+    assert(take_status(&health, 1000u + GAP, &status) == QSET_HEALTH_NO_DATA);
+}
+
+static void test_burst_is_coalesced_to_latest_state(void)
+{
+    qset_health_t health = {0};
+    qset_health_status_t status;
+    uint64_t now;
+
+    /* Starting -> Nominal -> Degraded -> Safe -> Stopping within 30 ms. */
+    assert(qset_health_init(&health, OBC, 0u) == QSET_HEALTH_OK);
+    assert(qset_health_initialization_complete(&health) == QSET_HEALTH_OK);
+    tick(&health, 0u);
+    expect_status(&health, 0u, ST_NOMINAL);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 10u);
+    tick(&health, 10u);
+    assert(take_status(&health, 10u, &status) == QSET_HEALTH_NO_DATA);
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_CRITICAL, 20u);
+    tick(&health, 20u);
+    assert(take_status(&health, 20u, &status) == QSET_HEALTH_NO_DATA);
+    assert(qset_health_request_stopping(&health) == QSET_HEALTH_OK);
+    tick(&health, 30u);
+
+    /* Polled every millisecond: nothing until the gap ends, then one status
+     * with the latest state, then nothing more. */
+    for (now = 30u; now < GAP; now++) {
+        assert(take_status(&health, now, &status) == QSET_HEALTH_NO_DATA);
+    }
+    assert(take_status(&health, GAP, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_STOPPING);
+    for (now = GAP; now < 10u * GAP; now++) {
+        tick(&health, now);
+        assert(take_status(&health, now, &status) == QSET_HEALTH_NO_DATA);
+    }
+}
+
+static void test_change_and_back_inside_gap_sends_once(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+    uint32_t i;
+
+    /* Degraded -> Safe -> Degraded inside one gap. A critical raise refused
+     * by a full registry latches Safe without leaving a counted critical
+     * fault, so Safe can be exited at once. */
+    start_nominal(&health);
+    for (i = 0u; i < QSET_HEALTH_MAX_FAULTS; i++) {
+        raise_fault(&health, (uint16_t)i, QSET_HEALTH_FAULT_RECOVERABLE, 1000u);
+    }
+    tick(&health, 1000u);
+    expect_status(&health, 1000u, ST_DEGRADED);
+
+    assert(qset_health_raise_fault(&health, 999u, QSET_HEALTH_FAULT_CRITICAL, 1010u) ==
+           QSET_HEALTH_FULL);
+    tick(&health, 1010u);
+    assert(state_of(&health) == ST_SAFE);
+    assert(take_status(&health, 1010u, &status) == QSET_HEALTH_NO_DATA);
+    assert(qset_health_request_exit_safe(&health) == QSET_HEALTH_OK);
+    tick(&health, 1020u);
+    assert(state_of(&health) == ST_DEGRADED);
+
+    /* Back where it was, but it changed: one status when the gap ends. */
+    assert(take_status(&health, 1000u + GAP - 1u, &status) == QSET_HEALTH_NO_DATA);
+    assert(take_status(&health, 1000u + GAP, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_DEGRADED);
+    assert(take_status(&health, 2000u, &status) == QSET_HEALTH_NO_DATA);
+}
+
+static void test_spaced_changes_are_each_sent_at_once(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    start_nominal(&health);
+    assert(take_status(&health, 0u, &status) == QSET_HEALTH_OK);
+
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, GAP);
+    tick(&health, GAP);
+    expect_status(&health, GAP, ST_DEGRADED);
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_CRITICAL, 2u * GAP);
+    tick(&health, 2u * GAP);
+    expect_status(&health, 2u * GAP, ST_SAFE);
+    assert(qset_health_request_stopping(&health) == QSET_HEALTH_OK);
+    tick(&health, 3u * GAP);
+    expect_status(&health, 3u * GAP, ST_STOPPING);
+}
+
+static void test_held_status_reports_values_when_sent(void)
+{
+    qset_health_t health;
+    qset_health_status_t status;
+
+    start_nominal(&health);
+    assert(take_status(&health, 1000u, &status) == QSET_HEALTH_OK);
+    raise_fault(&health, 1u, QSET_HEALTH_FAULT_RECOVERABLE, 1050u);
+    tick(&health, 1050u);
+    raise_fault(&health, 2u, QSET_HEALTH_FAULT_RECOVERABLE, 1100u);
+    tick(&health, 1100u);
+    /* Sent at 2000 ms: uptime and count as of then, not as of the change. */
+    assert(take_status(&health, 2000u, &status) == QSET_HEALTH_OK);
+    assert(status.state == ST_DEGRADED);
+    assert(status.uptime_s == 2u);
+    assert(status.active_fault_count == 2u);
+}
+
 int main(void)
 {
     test_init_and_argument_checks();
@@ -1863,6 +2000,12 @@ int main(void)
     test_count_change_without_state_change_sends_nothing();
     test_get_status_snapshot();
     test_unsolicited_status_argument_checks();
+    test_first_status_is_not_delayed();
+    test_change_inside_gap_waits_for_gap();
+    test_burst_is_coalesced_to_latest_state();
+    test_change_and_back_inside_gap_sends_once();
+    test_spaced_changes_are_each_sent_at_once();
+    test_held_status_reports_values_when_sent();
     puts("Portable C health manager: passed");
     return 0;
 }
