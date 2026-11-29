@@ -296,6 +296,13 @@ periodic state.
   per second, with a global maximum of five reports per second per node.
 - Suppressed counts remain diagnostic data. Errors are not queued without bound
   while the bus is unavailable.
+- Both rate limits use a sliding one-second window, not fixed buckets.
+- A report raised while the controller is not error-active, error-warning, or
+  error-passive (or whose state cannot be read) is dropped, not queued, and
+  not counted as suppressed.
+- Only a report accepted by the TX scheduler uses up a rate-limit entry.
+- A clock reading earlier than a remembered send time suppresses rather than
+  sends.
 - Version 1 uses a trusted-bus command policy. Only OBC application code emits
   commands, but receivers cannot authenticate the sender from the current ID.
   Wire-level authentication is deferred.
