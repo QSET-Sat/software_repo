@@ -4,6 +4,9 @@ RUST_SOURCES := $(wildcard protocol/rust/src/*.rs)
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pedantic -O2
 TRANSPORT_SOURCES := protocol/src/qset_can_transport.c protocol/src/qset_can_mock.c
+# The RX path reads QSET_LOCAL_NODE_ID, so it is compiled once per node.
+RX_SOURCES := protocol/src/qset_can_rx.c
+TX_SOURCES := protocol/src/qset_can_tx.c
 
 # Firmware targets select their node at build time: make node-config NODE=<name>
 # where <name> is one of NODES below (e.g. NODE=ADCS).
@@ -11,7 +14,7 @@ TRANSPORT_SOURCES := protocol/src/qset_can_transport.c protocol/src/qset_can_moc
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test health-test node-config node-test node-test-reject clean
+.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test clean
 
 all: $(RUST_STATICLIB)
 
@@ -62,6 +65,17 @@ build/test_can_transport: protocol/tests/test_can_transport.c $(TRANSPORT_SOURCE
 
 transport-test: build/test_can_transport
 	./build/test_can_transport
+
+# The scheduler is independent of Rust, local node selection, and FreeRTOS.
+build/test_can_tx: protocol/tests/test_can_tx.c $(TX_SOURCES) $(TRANSPORT_SOURCES) \
+                   protocol/include/qset_can_tx.h protocol/include/qset_can_transport.h \
+                   protocol/include/qset_can_mock.h protocol/include/qset_can.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_can_tx.c \
+	    $(TX_SOURCES) $(TRANSPORT_SOURCES) -o $@
+
+tx-test: build/test_can_tx
+	./build/test_can_tx
 
 build/test_health: protocol/tests/test_health.c protocol/src/qset_health.c \
                    protocol/include/qset_health.h
@@ -145,7 +159,19 @@ node-test-reject:
 	fi
 	@echo "PASSED  missing ID: rejected as expected"
 
-test: rust-test rust-check-no-std c-test transport-test health-test node-test node-test-reject
+# RX path tests (run by make test). The RX code uses QSET_LOCAL_NODE_ID, so
+# test_can_rx.c is built and run once per node, the same way node-test works.
+# It links the transport, the mock and the Rust library (for the decoders).
+rx-test: $(RUST_STATICLIB)
+	@for n in $(NODES); do \
+	    $(MAKE) -s node-config NODE=$$n || exit 1; \
+	    $(CC) $(CFLAGS) -Iprotocol/include -Ibuild/node/$$n protocol/tests/test_can_rx.c \
+	        $(RX_SOURCES) $(TRANSPORT_SOURCES) $(RUST_STATICLIB) \
+	        -o build/node/$$n/test_can_rx || exit 1; \
+	    ./build/node/$$n/test_can_rx || exit 1; \
+	done
+
+test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test
 
 clean:
 	cargo clean --manifest-path $(RUST_MANIFEST)

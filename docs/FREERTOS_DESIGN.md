@@ -30,19 +30,19 @@ depths, and interrupt rules will be fixed after board selection.
   yet; when it is, its push must drop the new frame when the queue is full and
   call `qset_can_controller_record_rx_queue_overflow` once for that frame. The
   call is nonblocking and ISR-safe, and `rx_queue_overflows` saturates.
-- TX queue-full failures are counted by the transport. The TX queue is not
-  built yet; when it is, its enqueue must refuse the frame when the queue is
-  full, return an immediate error to the caller, and call
+- TX queue-full failures are counted by the transport. The portable scheduler
+  (`qset_can_tx.h`) refuses full enqueue immediately and calls
   `qset_can_controller_record_tx_queue_full` once for that refusal. Several
-  tasks may send, so the call must be made inside the same lock or critical
-  section the queue uses to check for full. A busy controller seen by the TX
-  task is a normal wait and is not counted.
+  tasks may send, so callers must serialize the full check and increment
+  together with other scheduler access. A busy/full controller seen by poll is
+  backpressure on an already accepted frame, not a refused enqueue, and does
+  not increment this counter.
 - Invalid received frames are counted once each, at whichever level rejects
   them. Receive automatically discards and counts driver frames with an
-  impossible Classic CAN shape (ID above `0x7FF` or DLC above 8). The future RX
-  task must call `qset_can_controller_record_invalid_frame` once for each frame
-  that protocol validation rejects. Frames removed by hardware acceptance
-  filters, and invalid frames passed to transmit, are not counted.
+  impossible Classic CAN shape (ID above `0x7FF` or DLC above 8). The RX path
+  (`qset_can_rx.h`) calls `qset_can_controller_record_invalid_frame` once for
+  each frame that protocol validation rejects. Frames removed by hardware
+  acceptance filters, and invalid frames passed to transmit, are not counted.
 - Late, duplicate, and unexpected-sequence status responses are counted by the
   transport. Request correlation is not built yet; when it is, it accepts a
   response matching the node's outstanding request and otherwise calls exactly
@@ -58,6 +58,18 @@ depths, and interrupt rules will be fixed after board selection.
   once for each report it would send but skips because the per
   reason/offending-ID limit (1 per second) or the global limit (5 per second)
   is reached. Reports lost to bus-off or a full TX queue are not counted here.
+  The RX path decides whether this node owns a protocol error and passes each
+  report it owns to the reporter through its `report_violation` handler.
+- `qset_can_rx.h` is the receive path above the adapter. For each frame it
+  checks the structure, decodes the assigned message, applies the
+  protocol-error ownership rules, routes valid messages to the handlers the
+  node registered, and counts rejected frames. Hardware and driver failures
+  are left to the transport's counters and never become protocol violations.
+  It is built once per node (it uses `QSET_LOCAL_NODE_ID`) and does not use
+  FreeRTOS. Its rules and open assumptions are listed at the top of the header.
+- `qset_can_tx.h` provides the portable TX queue and scheduling step. It uses a
+  caller-owned array, submits at most one frame per poll, and retains every
+  frame on a transport error. It has no FreeRTOS dependency or internal locks.
 - Receive items wrap `qset_can_frame_t` with C-only bus-channel and monotonic
   microsecond metadata. The frame type and Rust ABI remain unchanged.
 - Vendor adapters implement a required operations table and translate their
@@ -96,9 +108,10 @@ depths, and interrupt rules will be fixed after board selection.
 ## Ownership and data flow
 
 ```text
-CAN controller → C ISR → C RX queue → C RX task → Rust frame validation
-                                             → future Rust message decoder
-future Rust encoder → C TX request → C TX queue → C TX task → CAN controller
+CAN controller → C ISR → C RX queue → C RX task → qset_can_rx_process
+                 (validate → decode → error ownership → route → count) → node handlers
+Rust encoder → qset_can_tx_enqueue → pending frames → qset_can_tx_poll → CAN controller
+                                                      (future TX task owner)
 ```
 
 - **C platform adapter:** implement the portable operations table, configure
@@ -107,14 +120,58 @@ future Rust encoder → C TX request → C TX queue → C TX task → CAN contro
   events before protocol validation.
 - **C/FreeRTOS layer:** use `xQueueSendFromISR` to hand complete received
   frames to an RX task and request a context switch when required. Keep ISR
-  work bounded. TX requests enter a bounded queue; a TX task owns controller
-  access, retries required by the eventual transport policy, and completion
-  reporting. Queue-full and driver failures must be observable to the caller
-  or diagnostics rather than silently dropped.
+  work bounded. TX requests enter the bounded portable scheduler; one TX task
+  owns poll and normal controller transmission. The wrapper provides caller
+  serialization and decides when to poll again after an error. Recovery and
+  any future completion reporting belong to separate integration policy.
+  Queue-full and driver failures must remain observable rather than silently
+  dropped.
 - **Rust protocol core:** validate ID/DLC, interpret the tier and node, and,
   once specified, encode/decode payloads and higher protocol services. It
   neither calls FreeRTOS nor touches hardware. C carries raw frames without
   editing their ID, DLC, or on-wire payload bytes.
+
+## Portable TX scheduling and future task integration
+
+Allocate a zero-initialized `qset_can_tx_t` and a separate static frame array.
+Call `qset_can_tx_init` once with the controller, array, and its capacity. The
+controller may be initialized before or after the scheduler; the handle and
+array must outlive every scheduler call. Capacity is chosen by the caller,
+not tied to the mock's queue depth or a FreeRTOS queue implementation.
+
+Producers call `qset_can_tx_enqueue` with complete frames. It validates only
+raw Classic CAN shape and copies ID, DLC, and all eight data bytes unchanged,
+including unused bytes beyond DLC. The caller may then reuse its input frame.
+Enqueue is O(1), makes no driver calls, and returns immediately when full.
+Successful enqueue means accepted into software storage, not delivered.
+
+One logical owner calls `qset_can_tx_poll`. Pending frames stay in arrival
+order; poll scans for the first lowest CAN ID, attempts one submission, and
+removes the frame only on controller acceptance. Shifting the remaining frames
+preserves equal-ID FIFO without sequence counters. Poll is O(capacity), with
+no waiting loop or allocation. Priority applies only to software-pending
+frames, and continuous lower-ID traffic can delay higher IDs. Poll success
+means controller acceptance, not delivery or a correlated response.
+
+Every transport error is returned unchanged with all frames still pending.
+This includes controller busy/full, failed state reads, driver failures, and
+states that cannot transmit. A later poll selects priority again, so a new
+lower-ID arrival may precede the frame whose submission failed. The scheduler
+neither retries internally nor starts bus-off recovery. It accepts frames
+while stopped, bus-off, or recovering, up to capacity; controller submissions
+remain stopped until the transport allows them again.
+
+Use one scheduler per controller. Producers enqueue only and do not bypass
+the TX owner with direct transmit calls. Callers serialize all scheduler
+calls, including the whole poll, and shared controller access. The scheduler
+does not enforce ownership at runtime or supply locks. The future FreeRTOS
+wrapper must provide that serialization, task wakeups, and the decision of
+when to poll again, while keeping enqueue nonblocking. Do not add a second
+consumer or an unbounded drain loop inside the portable scheduler.
+
+`make tx-test` tests this layer without Rust, local-node configuration, or
+FreeRTOS; it also runs under `make test`. Board queue depth, task priorities,
+stack sizes, and recovery timing remain deferred until hardware selection.
 
 ## Implementing controller event reporting in a board adapter
 
