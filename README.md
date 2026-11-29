@@ -74,6 +74,24 @@ make test
 make clean
 ```
 
+The four readable golden vectors are supplemented by deterministic conformance
+tests. Small domains are swept exhaustively; uptime uses endpoints, byte-carry
+boundaries, and a mixed-byte little-endian pattern rather than all 32-bit values.
+
+| Suite | Coverage |
+| ----- | -------- |
+| Rust unit tests | Per-message golden vectors, valid fields, reserved values, validation order, and codec boundaries |
+| [Rust conformance](protocol/rust/tests/conformance.rs) | Direct native/ABI comparisons; every 16-bit ID, node/index byte, raw tier, DLC, state/reason byte, and sequence; fault-count values and uptime boundaries |
+| [Compiled C conformance](protocol/tests/test_c_conformance.c) | Independent expected frames, all registered nodes/states/reasons, sequence and fault bytes, malformed frames and exact errors, and unchanged outputs on rejection |
+| [Health-to-wire integration](protocol/tests/test_health_wire.c) | Actual health snapshots and state changes through the codecs on all six nodes, uptime rollover, and fault-count saturation and stable recovery with a 300-slot registry |
+
+Both language entry points check exact round trips, zeroed unused transmit
+bytes, and ignored receive bytes beyond DLC. The existing standalone health,
+transport, TX, and RX suites also remain part of `make test`. These conformance
+tests cover the implemented protocol-violation codec; reporter/rate-limiter
+integration belongs to the separate reporter implementation. The existing CI
+matrix runs the complete command on both macOS and Ubuntu.
+
 The host build links the Rust standard library for its panic runtime, but the
 protocol code itself uses only `core` and does not allocate. Firmware builds
 will disable Cargo's `host-std` feature and select the target toolchain and
