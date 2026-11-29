@@ -53,8 +53,22 @@ rust-test:
 rust-check-no-std:
 	cargo check --manifest-path $(RUST_MANIFEST) --no-default-features
 
-c-test: build/test_c_api
+c-test: build/test_c_api build/test_c_conformance build/test_health_wire
 	./build/test_c_api
+	./build/test_c_conformance
+	./build/test_health_wire
+
+build/test_c_conformance: protocol/tests/test_c_conformance.c protocol/include/qset_can.h $(RUST_STATICLIB)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_c_conformance.c $(RUST_STATICLIB) -o $@
+
+# Exercise real health snapshots through the C ABI with enough fault slots
+# to reach saturation. The standalone health suites remain independent of Rust.
+build/test_health_wire: protocol/tests/test_health_wire.c protocol/src/qset_health.c \
+                        protocol/include/qset_health.h protocol/include/qset_can.h $(RUST_STATICLIB)
+	mkdir -p build
+	$(CC) $(CFLAGS) -DQSET_HEALTH_MAX_FAULTS=300u -Iprotocol/include \
+	    protocol/tests/test_health_wire.c protocol/src/qset_health.c $(RUST_STATICLIB) -o $@
 
 build/test_can_transport: protocol/tests/test_can_transport.c $(TRANSPORT_SOURCES) \
                           protocol/include/qset_can_transport.h \
