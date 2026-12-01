@@ -2,3 +2,9 @@
 /protocol/rust/target/
 /output
 .DS_Store
+/protocol/fuzz/target/
+/protocol/fuzz/corpus/
+/protocol/fuzz/artifacts/
+/protocol/fuzz/logs/
+/protocol/fuzz/__pycache__/
+/protocol/testing/target/

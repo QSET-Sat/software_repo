@@ -1,6 +1,7 @@
 RUST_MANIFEST := protocol/rust/Cargo.toml
 RUST_STATICLIB := protocol/rust/target/release/libqset_can_protocol.a
 RUST_SOURCES := $(wildcard protocol/rust/src/*.rs)
+FUZZ_TOOLCHAIN := nightly-2026-07-15
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pedantic -O2
 TRANSPORT_SOURCES := protocol/src/qset_can_transport.c protocol/src/qset_can_mock.c
@@ -16,7 +17,7 @@ REPORTER_SOURCES := protocol/src/qset_can_violation_reporter.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test clean
+.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test fuzz-smoke fuzz-ci clean
 
 all: $(RUST_STATICLIB)
 
@@ -205,6 +206,14 @@ rx-test: $(RUST_STATICLIB)
 	done
 
 test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test
+
+# Dependencies/toolchains are installed explicitly; these targets never install
+# tools or alter the default Rust toolchain. See docs/FUZZING.md.
+fuzz-smoke:
+	python3 protocol/fuzz/run.py --toolchain $(FUZZ_TOOLCHAIN) --seconds 20 --runs 10000
+
+fuzz-ci:
+	python3 protocol/fuzz/run.py --toolchain $(FUZZ_TOOLCHAIN) --seconds 300
 
 clean:
 	cargo clean --manifest-path $(RUST_MANIFEST)
