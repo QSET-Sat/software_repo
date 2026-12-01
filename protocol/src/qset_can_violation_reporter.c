@@ -112,7 +112,7 @@ qset_can_violation_result_t qset_can_violation_reporter_report(
             free_index = i;
         }
     }
-    if (same_pair_is_recent || recent_count >= QSET_CAN_VIOLATION_GLOBAL_LIMIT) {
+    if ((same_pair_is_recent != 0) || (recent_count >= QSET_CAN_VIOLATION_GLOBAL_LIMIT)) {
         /* Cannot fail: init checked that the controller pointer is not null. */
         (void)qset_can_controller_record_suppressed_violation_report(reporter->controller);
         return QSET_CAN_VIOLATION_SUPPRESSED;

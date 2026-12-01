@@ -67,8 +67,9 @@ depths, and interrupt rules will be fixed after board selection.
   frame on the node's TX scheduler. Time comes from a clock function supplied
   at init (the adapter's monotonic microsecond clock on a board, a fake clock
   in host tests). It runs in the RX task through the `report_violation`
-  handler, so the TX scheduler's serialization must cover the call. It does
-  not use FreeRTOS or `QSET_LOCAL_NODE_ID`.
+  handler, so the TX scheduler's serialization must cover the call. It runs
+  in the FreeRTOS firmware but calls no FreeRTOS functions itself, and it does
+  not read `QSET_LOCAL_NODE_ID`.
 - `qset_can_rx.h` is the receive path above the adapter. For each frame it
   checks the structure, decodes the assigned message, applies the
   protocol-error ownership rules, routes valid messages to the handlers the

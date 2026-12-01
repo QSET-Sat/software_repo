@@ -9,8 +9,10 @@
  *   2. drops it if the bus is not running, so nothing piles up during bus-off
  *   3. applies the rate limits, counting every report it skips
  *   4. hands the frame to the bounded TX scheduler (qset_can_tx.h)
- * The same code runs on every node. It does not use FreeRTOS and does not
- * read QSET_LOCAL_NODE_ID: the source node comes from the report itself.
+ * The same code runs on every node. It runs inside the FreeRTOS firmware
+ * (called from the RX task), but calls no FreeRTOS functions itself, so the
+ * host tests can build it without a kernel. It does not read
+ * QSET_LOCAL_NODE_ID: the source node comes from the report itself.
  *
  * WHERE THE RULES COME FROM (IMPLEMENTATION_DECISIONS.md, "Protocol-error
  * ownership and authorization")
