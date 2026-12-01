@@ -1,0 +1,41 @@
+name: Protocol fuzzing
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-07-15
+      - name: Install pinned cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Short push and PR campaign
+        if: github.event_name != 'workflow_dispatch'
+        run: make fuzz-smoke
+      - name: Longer manual campaign
+        if: github.event_name == 'workflow_dispatch'
+        run: make fuzz-ci
+      - name: Save fuzz logs and failure inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protocol-fuzz-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            protocol/fuzz/artifacts/
+            protocol/fuzz/logs/
+            protocol/fuzz/Cargo.lock
+          if-no-files-found: ignore
+          retention-days: 14

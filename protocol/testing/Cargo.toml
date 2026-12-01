@@ -1,0 +1,11 @@
+[package]
+name = "qset-can-test-support"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+qset-can-protocol = { path = "../rust" }
+
+[build-dependencies]
+cc = "1"

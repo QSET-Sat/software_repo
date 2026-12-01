@@ -14,4 +14,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust and C boundary tests
+        env:
+          PROPTEST_RNG_SEED: '7'
         run: make test
+      - name: Save property regression seeds on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: property-regressions-${{ matrix.os }}
+          path: protocol/rust/tests/proptest-regressions/
+          if-no-files-found: ignore

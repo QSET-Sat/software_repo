@@ -80,6 +80,11 @@ make test
 make clean
 ```
 
+Generated property tests and checked-in fuzz seed replay also run with
+`make test`. For short local sanitizer campaigns use `make fuzz-smoke`; for a
+longer campaign use `make fuzz-ci`. See [the fuzzing guide](docs/FUZZING.md) for
+one-time tool setup, replay/minimization commands, CI budgets, and coverage.
+
 The four readable golden vectors are supplemented by deterministic conformance
 tests. Small domains are swept exhaustively; uptime uses endpoints, byte-carry
 boundaries, and a mixed-byte little-endian pattern rather than all 32-bit values.
