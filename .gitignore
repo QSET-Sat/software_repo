@@ -1,2 +1,4 @@
 /build/
 /protocol/rust/target/
+/output
+.DS_Store
