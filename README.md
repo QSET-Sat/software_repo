@@ -40,13 +40,30 @@ sensor message is not a QSET production message.
   increments diagnostics; controller errors retain pending frames. Enqueue
   acceptance and controller acceptance do not imply delivery. Callers serialize
   access; a future FreeRTOS TX task can wrap the same scheduler.
+- A portable C health manager schedules this node's heartbeat once per
+  second, starting in the Starting state, from an injected monotonic
+  millisecond clock, with no RTOS or hardware calls. The OBC monitors every
+  subsystem and every subsystem monitors the OBC, recording each monitored
+  node's latest heartbeat. Three missed heartbeats declare a node missing,
+  after a ten-second startup grace period, and it recovers after a
+  provisional three good heartbeats. The health manager is the single owner
+  of the node state and of a fixed-size active-fault registry, and moves
+  between Starting, Nominal, Degraded, Safe, and Stopping by one
+  deterministic rule; subsystem Safe actions run through a callback. The
+  active-fault count is distinct active faults and missing nodes, keeps a
+  cleared fault for a provisional five-second stability interval, and
+  saturates at 254. Uptime is whole monotonic seconds since reset, wrapping
+  modulo 2^32. Registered tasks check in; the health manager
+  permits watchdog service only while every critical task is on time, and
+  never touches watchdog hardware itself. A state change makes one
+  unsolicited status snapshot due, and rapid changes are coalesced into at
+  most one status per provisional 200 ms gap, reporting the latest state.
 - Each firmware target selects its node ID at build time with
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).
-- Rust unit tests, linked C integration tests, standalone transport and TX tests,
-  node-configuration tests, the per-node receive-path tests, and the
-  violation-reporter tests run with
-  `make test`.
+- Rust unit tests, linked C integration tests, standalone transport, TX, and
+  health tests, node-configuration tests, the per-node receive-path tests, and
+  the violation-reporter tests run with `make test`.
 
 Rust owns application-protocol decisions. C owns the portable transport and
 will also own the FreeRTOS tasks, queues, hardware driver, and ISR handoff when
@@ -63,6 +80,24 @@ make test
 make clean
 ```
 
+The four readable golden vectors are supplemented by deterministic conformance
+tests. Small domains are swept exhaustively; uptime uses endpoints, byte-carry
+boundaries, and a mixed-byte little-endian pattern rather than all 32-bit values.
+
+| Suite | Coverage |
+| ----- | -------- |
+| Rust unit tests | Per-message golden vectors, valid fields, reserved values, validation order, and codec boundaries |
+| [Rust conformance](protocol/rust/tests/conformance.rs) | Direct native/ABI comparisons; every 16-bit ID, node/index byte, raw tier, DLC, state/reason byte, and sequence; fault-count values and uptime boundaries |
+| [Compiled C conformance](protocol/tests/test_c_conformance.c) | Independent expected frames, all registered nodes/states/reasons, sequence and fault bytes, malformed frames and exact errors, and unchanged outputs on rejection |
+| [Health-to-wire integration](protocol/tests/test_health_wire.c) | Actual health snapshots and state changes through the codecs on all six nodes, uptime rollover, and fault-count saturation and stable recovery with a 300-slot registry |
+
+Both language entry points check exact round trips, zeroed unused transmit
+bytes, and ignored receive bytes beyond DLC. The existing standalone health,
+transport, TX, and RX suites also remain part of `make test`. These conformance
+tests cover the implemented protocol-violation codec; reporter/rate-limiter
+integration belongs to the separate reporter implementation. The existing CI
+matrix runs the complete command on both macOS and Ubuntu.
+
 The host build links the Rust standard library for its panic runtime, but the
 protocol code itself uses only `core` and does not allocate. Firmware builds
 will disable Cargo's `host-std` feature and select the target toolchain and
@@ -78,11 +113,14 @@ panic/fault policy during board integration.
 - `protocol/include/qset_can_mock.h`: host mock interface and static storage
 - `protocol/include/qset_can_rx.h`: receive path and handler table
 - `protocol/include/qset_can_tx.h`: bounded priority TX scheduler and ownership contract
+- `protocol/include/qset_health.h`: portable C health manager contract
 - `protocol/include/qset_can_violation_reporter.h`: rate-limited protocol-violation reporter
-- `protocol/src`: portable transport wrapper, mock, receive path, TX scheduler and violation reporter
+- `protocol/src`: portable transport wrapper, mock, receive path, TX scheduler, health manager, and violation reporter
 - `protocol/tests/test_c_api.c`: linked C/Rust boundary test
 - `protocol/tests/test_can_transport.c`: standalone C transport/mock test
 - `protocol/tests/test_can_tx.c`: standalone TX ordering, capacity and failure tests
+- `protocol/tests/test_health.c`: standalone C health manager test
+- `protocol/tests/test_health_fault_count.c`: fault-count saturation test, built with a larger registry
 - `protocol/tests/test_node_config.c`: host test built once per node configuration
 - `protocol/tests/test_can_rx.c`: receive-path host test, built once per node
 - `protocol/tests/test_can_violation_reporter.c`: rate-limit, bus-down and TX-full tests with a fake clock

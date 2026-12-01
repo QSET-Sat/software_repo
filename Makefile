@@ -16,7 +16,7 @@ REPORTER_SOURCES := protocol/src/qset_can_violation_reporter.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test node-config node-test node-test-reject rx-test violation-test clean
+.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test clean
 
 all: $(RUST_STATICLIB)
 
@@ -55,8 +55,22 @@ rust-test:
 rust-check-no-std:
 	cargo check --manifest-path $(RUST_MANIFEST) --no-default-features
 
-c-test: build/test_c_api
+c-test: build/test_c_api build/test_c_conformance build/test_health_wire
 	./build/test_c_api
+	./build/test_c_conformance
+	./build/test_health_wire
+
+build/test_c_conformance: protocol/tests/test_c_conformance.c protocol/include/qset_can.h $(RUST_STATICLIB)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_c_conformance.c $(RUST_STATICLIB) -o $@
+
+# Exercise real health snapshots through the C ABI with enough fault slots
+# to reach saturation. The standalone health suites remain independent of Rust.
+build/test_health_wire: protocol/tests/test_health_wire.c protocol/src/qset_health.c \
+                        protocol/include/qset_health.h protocol/include/qset_can.h $(RUST_STATICLIB)
+	mkdir -p build
+	$(CC) $(CFLAGS) -DQSET_HEALTH_MAX_FAULTS=300u -Iprotocol/include \
+	    protocol/tests/test_health_wire.c protocol/src/qset_health.c $(RUST_STATICLIB) -o $@
 
 build/test_can_transport: protocol/tests/test_can_transport.c $(TRANSPORT_SOURCES) \
                           protocol/include/qset_can_transport.h \
@@ -94,6 +108,24 @@ build/test_can_violation_reporter: protocol/tests/test_can_violation_reporter.c 
 
 violation-test: build/test_can_violation_reporter
 	./build/test_can_violation_reporter
+
+build/test_health: protocol/tests/test_health.c protocol/src/qset_health.c \
+                   protocol/include/qset_health.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_health.c \
+	    protocol/src/qset_health.c -o $@
+
+# Saturation at 254 needs more registry slots than the default, so this test
+# builds the module with a larger QSET_HEALTH_MAX_FAULTS.
+build/test_health_fault_count: protocol/tests/test_health_fault_count.c \
+                               protocol/src/qset_health.c protocol/include/qset_health.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DQSET_HEALTH_MAX_FAULTS=300u -Iprotocol/include \
+	    protocol/tests/test_health_fault_count.c protocol/src/qset_health.c -o $@
+
+health-test: build/test_health build/test_health_fault_count
+	./build/test_health
+	./build/test_health_fault_count
 
 # Node configuration tests (run by make test):
 #   Tests 1-6  (node-test):        OBC, ADCS, COMMS, PAYLOAD, BATT, MPPT each
@@ -172,7 +204,7 @@ rx-test: $(RUST_STATICLIB)
 	    ./build/node/$$n/test_can_rx || exit 1; \
 	done
 
-test: rust-test rust-check-no-std c-test transport-test tx-test node-test node-test-reject rx-test violation-test
+test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test
 
 clean:
 	cargo clean --manifest-path $(RUST_MANIFEST)
