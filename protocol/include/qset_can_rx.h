@@ -24,9 +24,10 @@
  *   once with qset_can_controller_record_invalid_frame. Receive itself counts
  *   impossible frames and controller events (overruns, bus-off, ...), so
  *   hardware problems never become protocol violations.
- * - Sending reports: the violation reporter (not built yet) does the rate
- *   limiting and sending, and counts suppressed reports (FREERTOS_DESIGN.md).
- *   This code only decides whether this node should report.
+ * - Sending reports: the violation reporter (qset_can_violation_reporter.h)
+ *   does the rate limiting and sending, and counts suppressed reports. Wire
+ *   report_violation to it. This code only decides whether this node should
+ *   report.
  *
  * ASSUMPTIONS STILL OPEN
  * A1. A frame that claims to come from this node is ignored. In normal mode a

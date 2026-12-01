@@ -53,13 +53,23 @@ depths, and interrupt rules will be fixed after board selection.
   (anything else). It calls them only from the task that owns correlation.
   These counters stay zero on nodes that do not issue requests.
 - Suppressed protocol violation reports are counted by the transport. The
-  violation reporter and its rate limiter are not built yet; when they are,
-  the reporter calls `qset_can_controller_record_suppressed_violation_report`
-  once for each report it would send but skips because the per
-  reason/offending-ID limit (1 per second) or the global limit (5 per second)
-  is reached. Reports lost to bus-off or a full TX queue are not counted here.
-  The RX path decides whether this node owns a protocol error and passes each
-  report it owns to the reporter through its `report_violation` handler.
+  violation reporter (`qset_can_violation_reporter.h`) calls
+  `qset_can_controller_record_suppressed_violation_report` once for each
+  report it would send but skips because the per reason/offending-ID limit
+  (1 per second) or the global limit (5 per second) is reached. Reports lost
+  to bus-off or a full TX queue are not counted here. The RX path decides
+  whether this node owns a protocol error and passes each report it owns to
+  the reporter through its `report_violation` handler.
+- `qset_can_violation_reporter.h` encodes each owned report, drops it without
+  queuing while the controller is not in an error-active, error-warning, or
+  error-passive state, applies both rate limits over a sliding one-second
+  window using a fixed table of the last five reports sent, and enqueues the
+  frame on the node's TX scheduler. Time comes from a clock function supplied
+  at init (the adapter's monotonic microsecond clock on a board, a fake clock
+  in host tests). It runs in the RX task through the `report_violation`
+  handler, so the TX scheduler's serialization must cover the call. It runs
+  in the FreeRTOS firmware but calls no FreeRTOS functions itself, and it does
+  not read `QSET_LOCAL_NODE_ID`.
 - `qset_can_rx.h` is the receive path above the adapter. For each frame it
   checks the structure, decodes the assigned message, applies the
   protocol-error ownership rules, routes valid messages to the handlers the
@@ -110,6 +120,8 @@ depths, and interrupt rules will be fixed after board selection.
 ```text
 CAN controller → C ISR → C RX queue → C RX task → qset_can_rx_process
                  (validate → decode → error ownership → route → count) → node handlers
+                                        report_violation → violation reporter
+                                 (bus check → rate limit → encode) → qset_can_tx_enqueue
 Rust encoder → qset_can_tx_enqueue → pending frames → qset_can_tx_poll → CAN controller
                                                       (future TX task owner)
 ```

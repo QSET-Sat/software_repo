@@ -7,6 +7,8 @@ TRANSPORT_SOURCES := protocol/src/qset_can_transport.c protocol/src/qset_can_moc
 # The RX path reads QSET_LOCAL_NODE_ID, so it is compiled once per node.
 RX_SOURCES := protocol/src/qset_can_rx.c
 TX_SOURCES := protocol/src/qset_can_tx.c
+# The violation reporter does not use QSET_LOCAL_NODE_ID, so it is built once.
+REPORTER_SOURCES := protocol/src/qset_can_violation_reporter.c
 
 # Firmware targets select their node at build time: make node-config NODE=<name>
 # where <name> is one of NODES below (e.g. NODE=ADCS).
@@ -14,7 +16,7 @@ TX_SOURCES := protocol/src/qset_can_tx.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test clean
+.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test clean
 
 all: $(RUST_STATICLIB)
 
@@ -90,6 +92,22 @@ build/test_can_tx: protocol/tests/test_can_tx.c $(TX_SOURCES) $(TRANSPORT_SOURCE
 
 tx-test: build/test_can_tx
 	./build/test_can_tx
+
+# Violation reporter tests (run by make test). Built once, like the TX
+# scheduler, and linked with the Rust library for the encoder.
+build/test_can_violation_reporter: protocol/tests/test_can_violation_reporter.c \
+                                   $(REPORTER_SOURCES) $(TX_SOURCES) $(TRANSPORT_SOURCES) \
+                                   protocol/include/qset_can_violation_reporter.h \
+                                   protocol/include/qset_can_tx.h \
+                                   protocol/include/qset_can_transport.h \
+                                   protocol/include/qset_can_mock.h protocol/include/qset_can.h \
+                                   $(RUST_STATICLIB)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include protocol/tests/test_can_violation_reporter.c \
+	    $(REPORTER_SOURCES) $(TX_SOURCES) $(TRANSPORT_SOURCES) $(RUST_STATICLIB) -o $@
+
+violation-test: build/test_can_violation_reporter
+	./build/test_can_violation_reporter
 
 build/test_health: protocol/tests/test_health.c protocol/src/qset_health.c \
                    protocol/include/qset_health.h
@@ -180,12 +198,13 @@ rx-test: $(RUST_STATICLIB)
 	@for n in $(NODES); do \
 	    $(MAKE) -s node-config NODE=$$n || exit 1; \
 	    $(CC) $(CFLAGS) -Iprotocol/include -Ibuild/node/$$n protocol/tests/test_can_rx.c \
-	        $(RX_SOURCES) $(TRANSPORT_SOURCES) $(RUST_STATICLIB) \
+	        $(RX_SOURCES) $(REPORTER_SOURCES) $(TX_SOURCES) $(TRANSPORT_SOURCES) \
+	        $(RUST_STATICLIB) \
 	        -o build/node/$$n/test_can_rx || exit 1; \
 	    ./build/node/$$n/test_can_rx || exit 1; \
 	done
 
-test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test
+test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test
 
 clean:
 	cargo clean --manifest-path $(RUST_MANIFEST)

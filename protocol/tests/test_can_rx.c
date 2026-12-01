@@ -13,6 +13,8 @@
  */
 #include "qset_can_mock.h"
 #include "qset_can_rx.h"
+#include "qset_can_tx.h"
+#include "qset_can_violation_reporter.h"
 #include "qset_local_node.h"
 
 #include <stddef.h>
@@ -641,6 +643,189 @@ static void test_impossible_items_given_to_process(void)
     }
 }
 
+/* ---- Storm test: RX path + violation reporter + TX scheduler on the mock ---- */
+
+#define STORM_FRAMES 10u
+#define STORM_TX_CAPACITY 8u
+
+typedef struct {
+    recorder_t rec; /* Must stay first: the record_* handlers cast context to it. */
+    qset_can_violation_reporter_t reporter;
+} storm_context_t;
+
+static uint64_t read_storm_clock(void *context)
+{
+    return *(const uint64_t *)context;
+}
+
+/* The node's report_violation handler: record it, then hand it to the reporter,
+ * the way firmware will. */
+static void forward_report(void *context, const qset_can_protocol_violation_t *report)
+{
+    storm_context_t *storm = (storm_context_t *)context;
+
+    storm->rec.reports++;
+    storm->rec.last_report = *report;
+    (void)qset_can_violation_reporter_report(&storm->reporter, report);
+}
+
+/* Receives STORM_FRAMES bad frames within one second, transmits whatever the
+ * reporter queued, then feeds those frames back through this node's RX path
+ * the way the bus would. Checks that nothing it sent causes another report.
+ * Returns how many frames this node put on the bus and copies them out. */
+static uint32_t run_storm(const char *name, const qset_can_frame_t *bad,
+                          qset_can_frame_t *sent_out, uint32_t *reports_out)
+{
+    fixture_t f;
+    storm_context_t storm;
+    qset_can_tx_t tx;
+    qset_can_frame_t storage[STORM_TX_CAPACITY];
+    qset_can_rx_handlers_t handlers = all_handlers;
+    qset_can_rx_item_t item;
+    qset_can_diagnostics_t diag;
+    uint64_t now_us = TEST_TIME_US;
+    uint32_t sent = 0u;
+    uint32_t i;
+
+    current_case = name;
+    setup_controller(&f);
+    memset(&storm, 0, sizeof(storm));
+    memset(&tx, 0, sizeof(tx));
+    handlers.report_violation = forward_report;
+    CHECK(qset_can_tx_init(&tx, &f.controller, storage, STORM_TX_CAPACITY) ==
+          QSET_CAN_DRIVER_OK);
+    CHECK(qset_can_violation_reporter_init(&storm.reporter, &f.controller, &tx,
+                                           read_storm_clock, &now_us) ==
+          QSET_CAN_VIOLATION_OK);
+    CHECK(qset_can_rx_init(&f.rx, &f.controller, &handlers, &storm) == QSET_CAN_RX_OK);
+
+    /* Ten bad frames, 1 ms apart: all inside one rate-limit window. */
+    for (i = 0u; i < STORM_FRAMES; i++) {
+        CHECK(qset_can_mock_inject_receive(&f.mock, &bad[i]) == QSET_CAN_DRIVER_OK);
+        CHECK(qset_can_rx_poll(&f.rx) == QSET_CAN_RX_REJECTED);
+        now_us += UINT64_C(1000);
+    }
+    CHECK(qset_can_rx_poll(&f.rx) == QSET_CAN_RX_NO_FRAME);
+    *reports_out = (uint32_t)storm.rec.reports;
+
+    /* Transmit everything the reporter queued (bounded by the TX capacity). */
+    for (i = 0u; i <= STORM_TX_CAPACITY; i++) {
+        qset_can_driver_result_t result = qset_can_tx_poll(&tx);
+
+        if (result == QSET_CAN_DRIVER_NO_DATA) {
+            break;
+        }
+        CHECK(result == QSET_CAN_DRIVER_OK);
+        sent++;
+    }
+    CHECK(sent <= QSET_CAN_VIOLATION_GLOBAL_LIMIT);
+
+    /* The mock loops sent frames back. Each is this node's own valid report,
+     * so RX ignores it and the reporter is not called again. */
+    for (i = 0u; i < sent; i++) {
+        CHECK(qset_can_controller_receive(&f.controller, &item) == QSET_CAN_DRIVER_OK);
+        sent_out[i] = item.frame;
+        CHECK(qset_can_rx_process(&f.rx, &item) == QSET_CAN_RX_IGNORED);
+    }
+    CHECK(storm.rec.reports == (int)*reports_out);
+    CHECK(tx.count == 0u);
+
+    diag = diag_of(&f);
+    CHECK(diag.invalid_frames == STORM_FRAMES);
+    CHECK(diag.suppressed_violation_reports == *reports_out - sent);
+    CHECK(diag.tx_queue_full_failures == 0u);
+    return sent;
+}
+
+static void check_frame(const qset_can_frame_t *frame, uint16_t id, const uint8_t *data4)
+{
+    static const uint8_t zeros[4] = {0u, 0u, 0u, 0u};
+
+    CHECK(frame->id == id && frame->dlc == 4u);
+    CHECK(memcmp(frame->data, data4, 4u) == 0);
+    CHECK(memcmp(&frame->data[4], zeros, 4u) == 0);
+}
+
+/* One malformed frame, repeated, makes at most one report, from one node.
+ * Each run checks this node; across the six runs, exactly one node (or none)
+ * transmits. Malformed error frames make no report anywhere. */
+static void test_one_bad_frame_cannot_start_a_storm(void)
+{
+    static const uint8_t adcs_wrong_dlc_0x220[4] = {0x02u, 0x20u, 0x02u, 0x02u};
+    static const uint8_t obc_wrong_dlc_0x003[4] = {0x02u, 0x03u, 0x00u, 0x01u};
+    static const qset_can_frame_t command_dlc_2 = {.id = 0x220u, .dlc = 2u, .data = {0x2au}};
+    static const qset_can_frame_t heartbeat_dlc_1 = {.id = 0x003u, .dlc = 1u, .data = {0x01u}};
+    static const qset_can_frame_t violation_dlc_3 = {
+        .id = 0x120u, .dlc = 3u, .data = {0x02u, 0x20u, 0x02u}};
+    qset_can_frame_t bad[STORM_FRAMES];
+    qset_can_frame_t sent[STORM_TX_CAPACITY];
+    uint32_t reports = 0u;
+    uint32_t count;
+    uint32_t i;
+
+    /* Bad command to ADCS: only ADCS reports, once. */
+    for (i = 0u; i < STORM_FRAMES; i++) {
+        bad[i] = command_dlc_2;
+    }
+    count = run_storm("storm: bad command to ADCS", bad, sent, &reports);
+    if (local_is(QSET_CAN_NODE_ADCS)) {
+        CHECK(reports == STORM_FRAMES && count == 1u);
+        check_frame(&sent[0], 0x120u, adcs_wrong_dlc_0x220);
+    } else {
+        CHECK(reports == 0u && count == 0u);
+    }
+
+    /* Bad heartbeat from COMMS: only the OBC reports, once. */
+    for (i = 0u; i < STORM_FRAMES; i++) {
+        bad[i] = heartbeat_dlc_1;
+    }
+    count = run_storm("storm: bad heartbeat from COMMS", bad, sent, &reports);
+    if (local_is_obc()) {
+        CHECK(reports == STORM_FRAMES && count == 1u);
+        check_frame(&sent[0], 0x110u, obc_wrong_dlc_0x003);
+    } else {
+        CHECK(reports == 0u && count == 0u);
+    }
+
+    /* Bad protocol-violation frame: nobody reports, not even the OBC. */
+    for (i = 0u; i < STORM_FRAMES; i++) {
+        bad[i] = violation_dlc_3;
+    }
+    count = run_storm("storm: bad violation frame", bad, sent, &reports);
+    CHECK(reports == 0u && count == 0u);
+}
+
+/* Ten different bad frames in one second: the OBC owns all of them but sends
+ * only five reports; the rest are counted as suppressed. */
+static void test_global_limit_through_rx(void)
+{
+    qset_can_frame_t bad[STORM_FRAMES];
+    qset_can_frame_t sent[STORM_TX_CAPACITY];
+    uint32_t reports = 0u;
+    uint32_t count;
+    uint32_t i;
+
+    for (i = 0u; i < 5u; i++) {
+        /* Heartbeats from nodes 2..6 with DLC 1, node status from 2..6 with DLC 3. */
+        memset(&bad[i], 0, sizeof(bad[i]));
+        bad[i].id = (uint16_t)(0x002u + i);
+        bad[i].dlc = 1u;
+        memset(&bad[i + 5u], 0, sizeof(bad[i + 5u]));
+        bad[i + 5u].id = (uint16_t)(0x420u + 0x10u * i);
+        bad[i + 5u].dlc = 3u;
+    }
+    count = run_storm("global limit through RX", bad, sent, &reports);
+    if (local_is_obc()) {
+        CHECK(reports == STORM_FRAMES);
+        CHECK(count == QSET_CAN_VIOLATION_GLOBAL_LIMIT);
+        for (i = 0u; i < count; i++) {
+            CHECK(sent[i].id == 0x110u);
+        }
+    } else {
+        CHECK(reports == 0u && count == 0u);
+    }
+}
+
 int main(void)
 {
     test_api_errors();
@@ -654,6 +839,8 @@ int main(void)
     test_unaddressable_frames();
     test_hardware_errors_are_not_violations();
     test_impossible_items_given_to_process();
+    test_one_bad_frame_cannot_start_a_storm();
+    test_global_limit_through_rx();
 
     printf("PASSED  %s (0x%x): RX path\n", QSET_LOCAL_NODE_NAME, (unsigned)QSET_LOCAL_NODE_ID);
     return 0;

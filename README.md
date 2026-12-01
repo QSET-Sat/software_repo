@@ -28,6 +28,12 @@ sensor message is not a QSET production message.
   frame, applies the protocol-error ownership rules, routes valid messages to
   the handlers a node registers, and counts rejected frames in the transport
   diagnostics. It is tested for all six node builds with the mock adapter.
+- A portable C violation reporter (`qset_can_violation_reporter.h`) sends the
+  protocol-violation reports the receive path hands it. It limits each
+  reason/offending-ID pair to one report per second and each node to five
+  per second, counts suppressed reports in the diagnostics, and never queues
+  reports while the bus is down. Host tests use an injected fake clock, and
+  per-node tests show one malformed frame cannot start an error storm.
 - A portable C TX scheduler (`qset_can_tx.h`) uses caller-owned frame storage
   and nonblocking enqueue. One owner polls the lowest pending CAN ID first,
   with FIFO order for equal IDs. Full enqueue returns an immediate error and
@@ -56,8 +62,8 @@ sensor message is not a QSET production message.
   `make node-config NODE=<name>`. See
   [Local node selection](protocol/SPEC.md#local-node-selection).
 - Rust unit tests, linked C integration tests, standalone transport, TX, and
-  health tests, node-configuration tests, and the per-node receive-path tests
-  run with `make test`.
+  health tests, node-configuration tests, the per-node receive-path tests, and
+  the violation-reporter tests run with `make test`.
 
 Rust owns application-protocol decisions. C owns the portable transport and
 will also own the FreeRTOS tasks, queues, hardware driver, and ISR handoff when
@@ -108,7 +114,8 @@ panic/fault policy during board integration.
 - `protocol/include/qset_can_rx.h`: receive path and handler table
 - `protocol/include/qset_can_tx.h`: bounded priority TX scheduler and ownership contract
 - `protocol/include/qset_health.h`: portable C health manager contract
-- `protocol/src`: portable transport wrapper, mock, receive path, TX scheduler, and health manager
+- `protocol/include/qset_can_violation_reporter.h`: rate-limited protocol-violation reporter
+- `protocol/src`: portable transport wrapper, mock, receive path, TX scheduler, health manager, and violation reporter
 - `protocol/tests/test_c_api.c`: linked C/Rust boundary test
 - `protocol/tests/test_can_transport.c`: standalone C transport/mock test
 - `protocol/tests/test_can_tx.c`: standalone TX ordering, capacity and failure tests
@@ -116,6 +123,7 @@ panic/fault policy during board integration.
 - `protocol/tests/test_health_fault_count.c`: fault-count saturation test, built with a larger registry
 - `protocol/tests/test_node_config.c`: host test built once per node configuration
 - `protocol/tests/test_can_rx.c`: receive-path host test, built once per node
+- `protocol/tests/test_can_violation_reporter.c`: rate-limit, bus-down and TX-full tests with a fake clock
 - `docs/FREERTOS_DESIGN.md`: implemented C boundary and planned RTOS integration
 - `docs/IMPLEMENTATION_DECISIONS.md`: approved implementation policy and deferred decisions
 - `NEXT_STEPS.md`: follow-on milestones and approval gates
