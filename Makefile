@@ -1,4 +1,6 @@
 RUST_MANIFEST := protocol/rust/Cargo.toml
+TEST_SUPPORT_MANIFEST := protocol/testing/Cargo.toml
+FUZZ_MANIFEST := protocol/fuzz/Cargo.toml
 RUST_STATICLIB := protocol/rust/target/release/libqset_can_protocol.a
 RUST_SOURCES := $(wildcard protocol/rust/src/*.rs)
 FUZZ_TOOLCHAIN := nightly-2026-07-15
@@ -17,7 +19,7 @@ REPORTER_SOURCES := protocol/src/qset_can_violation_reporter.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all test rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test fuzz-smoke fuzz-ci clean
+.PHONY: all check test rust-fmt-check rust-lint rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test fuzz-smoke fuzz-ci clean
 
 all: $(RUST_STATICLIB)
 
@@ -49,6 +51,21 @@ $(NODE_CONFIG): Makefile
 	  '#define QSET_LOCAL_NODE_ID QSET_CAN_NODE_$(NODE)' \
 	  '' \
 	  '#endif' > $@
+
+# Stable quality gates cover production code, test support, and fuzz harnesses.
+# Select test support explicitly for linting, using the existing fuzz lockfile.
+rust-fmt-check:
+	cargo fmt --manifest-path $(RUST_MANIFEST) -- --check
+	cargo fmt --manifest-path $(TEST_SUPPORT_MANIFEST) -- --check
+	cargo fmt --manifest-path $(FUZZ_MANIFEST) -- --check
+
+rust-lint:
+	cargo clippy --manifest-path $(RUST_MANIFEST) --locked --all-targets -- -D warnings
+	cargo clippy --manifest-path $(RUST_MANIFEST) --locked --no-default-features --lib -- -D warnings
+	cargo clippy --manifest-path $(FUZZ_MANIFEST) --locked --all-targets \
+	    -p qset-can-test-support -p qset-can-fuzz -- -D warnings
+
+check: rust-fmt-check rust-lint test
 
 rust-test:
 	cargo test --manifest-path $(RUST_MANIFEST)

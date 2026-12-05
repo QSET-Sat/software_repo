@@ -4,18 +4,29 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check Rust formatting (all crates)
+        run: make rust-fmt-check
+      - name: Lint Rust (all crates and no_std)
+        run: make rust-lint
       - name: Run Rust and C boundary tests
         env:
           PROPTEST_RNG_SEED: '7'
+          PROPTEST_CASES: '256'
         run: make test
       - name: Save property regression seeds on failure
         if: failure()
