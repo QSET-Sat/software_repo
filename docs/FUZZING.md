@@ -6,6 +6,8 @@ Run these commands from the repository root. Nothing stages or commits files.
 
 ```sh
 make test
+# Include formatting and linting for all three Rust crates:
+PROPTEST_CASES=256 PROPTEST_RNG_SEED=7 make check
 # Only the new generated properties and checked-in fuzz seed replay:
 cargo test --manifest-path protocol/rust/Cargo.toml --test properties
 # More generated cases, with a repeatable seed:
@@ -13,6 +15,9 @@ PROPTEST_CASES=4096 PROPTEST_RNG_SEED=7 cargo test --manifest-path protocol/rust
 ```
 
 The normal test suite needs stable Rust, Cargo, a C11 compiler and Make.
+`make check` also needs Rustfmt, Clippy, and a C++ compiler; see the
+[quality gate commands](../README.md#build-and-test). It lints the fuzz harnesses
+on stable without running a sanitizer campaign or requiring cargo-fuzz.
 Cargo downloads development dependencies on the first run. Property tests
 default to 256 cases per property; they mix completely arbitrary frames,
 plausible headers, valid messages with dirty unused bytes, and mutations of
@@ -122,12 +127,16 @@ name, then add an explicit regression assertion if it exposes a production bug.
 
 ## CI and repeatability
 
-The existing stable macOS/Ubuntu matrix includes properties and seed replay,
-using Proptest seed 7. `Protocol fuzzing` runs a bounded Linux smoke campaign on
-pushes and pull requests. Use its **Run workflow** action to select the current
+The stable macOS/Ubuntu matrix checks formatting and linting for all three Rust
+crates, then runs `make test`, including properties and seed replay with
+`PROPTEST_CASES=256` and `PROPTEST_RNG_SEED=7`. `Protocol fuzzing` runs a bounded
+Linux smoke campaign on pushes and pull requests. Use its **Run workflow** action to select the current
 branch and run the longer campaign manually. The job is capped at 30 minutes
 including setup/build time and uploads logs, crash inputs, and its resolved fuzz
 lockfile for 14 days, including on failure.
+
+After the one-time tool setup, reproduce the full PR suite from the repository
+root with `PROPTEST_CASES=256 PROPTEST_RNG_SEED=7 make check fuzz-smoke`.
 
 Both campaigns use seed 7, a dated nightly, a pinned cargo-fuzz release, and fresh
 tracked seed corpora. Run-count bounds make the smoke job repeatable on the same

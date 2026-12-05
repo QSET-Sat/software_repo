@@ -80,10 +80,51 @@ make test
 make clean
 ```
 
+For the stable CI quality gates, also install Rustfmt and Clippy and have a C++
+compiler available (the fuzz harness dependency builds libFuzzer):
+
+```sh
+rustup component add --toolchain stable rustfmt clippy
+make rust-fmt-check  # Check all three Rust crates without rewriting files
+make rust-lint       # All targets, warnings denied, plus no_std linting
+PROPTEST_CASES=256 PROPTEST_RNG_SEED=7 make check
+```
+
+`make check` combines formatting, linting, and `make test`. It uses stable Rust
+with the default toolchain setup; it does not install tools or change toolchains.
+`make test` remains available for tests and the host `no_std` check alone.
+Linting uses the committed lockfiles, including explicitly selecting the test
+support crate through the fuzz manifest so its code is checked too.
+
+Every pull request and push runs these gates automatically:
+
+| Required check | Local command | CI hosts |
+| -------------- | ------------- | -------- |
+| Rust formatting | `make rust-fmt-check` | macOS, Linux |
+| Rust linting | `make rust-lint` | macOS, Linux |
+| Rust unit tests | `make rust-test` | macOS, Linux |
+| `no_std` build check | `make rust-check-no-std` | macOS, Linux |
+| C compilation with warnings as errors | `make test` (C11, `-Wall -Wextra -Werror -pedantic`) | macOS, Linux |
+| Linked C/Rust and ABI tests | `make c-test` (also included in `make test`) | macOS, Linux |
+| Rust and C conformance tests | `make rust-test c-test` | macOS, Linux |
+| Bounded property tests and seed replay | `make rust-test` (256 cases per property, seed 7 in CI) | macOS, Linux |
+| Bounded sanitizer fuzzing | `make fuzz-smoke` (three targets, 20 seconds or 10,000 runs each) | Linux |
+| Host builds and portable integration suites | `make test` | macOS, Linux |
+
+The linked tests assert C/Rust structure layouts, and the conformance tests
+compare codecs with independent expected frames. A failing assertion, compiler
+warning, lint, or fuzz failure fails its CI job. All checks run on hosts with
+mock controllers and require no target hardware. The `no_std` gate checks the
+protocol on the host with default features disabled; target-specific firmware
+builds remain deferred.
+
 Generated property tests and checked-in fuzz seed replay also run with
 `make test`. For short local sanitizer campaigns use `make fuzz-smoke`; for a
 longer campaign use `make fuzz-ci`. See [the fuzzing guide](docs/FUZZING.md) for
 one-time tool setup, replay/minimization commands, CI budgets, and coverage.
+After that setup, `PROPTEST_CASES=256 PROPTEST_RNG_SEED=7 make check fuzz-smoke`
+runs the full PR suite locally. The stable gates need no nightly toolchain or
+cargo-fuzz; sanitizer campaigns use the existing pinned nightly.
 
 The four readable golden vectors are supplemented by deterministic conformance
 tests. Small domains are swept exhaustively; uptime uses endpoints, byte-carry
