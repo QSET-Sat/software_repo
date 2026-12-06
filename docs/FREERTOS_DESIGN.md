@@ -44,14 +44,33 @@ depths, and interrupt rules will be fixed after board selection.
   each frame that protocol validation rejects. Frames removed by hardware
   acceptance filters, and invalid frames passed to transmit, are not counted.
 - Late, duplicate, and unexpected-sequence status responses are counted by the
-  transport. Request correlation is not built yet; when it is, it accepts a
+  transport. The request correlator (`qset_can_correlator.h`) accepts a
   response matching the node's outstanding request and otherwise calls exactly
   one of `qset_can_controller_record_late_response` (matches the node's last
   request that failed after its final timeout),
   `qset_can_controller_record_duplicate_response` (matches the node's last
   answered request), or `qset_can_controller_record_unexpected_sequence`
   (anything else). It calls them only from the task that owns correlation.
-  These counters stay zero on nodes that do not issue requests.
+  Unsolicited status (sequence 0) is not counted. These counters stay zero on
+  nodes that do not issue requests.
+- `qset_can_correlator.h` is the OBC's request side. `start` encodes a
+  request-status command with the destination's next sequence (1 to 255,
+  wrapping to 1) and enqueues it. It refuses a second request to a node that
+  already has one outstanding, and queues nothing while the controller is not
+  in an error-active, error-warning, or error-passive state. `poll` resends
+  the same frame after the provisional 500 ms timeout, up to three attempts in
+  total, then fails the request, frees its slot, and calls the firmware's
+  `raise_comm_fault` callback; the next answered request to that node calls
+  `clear_comm_fault`. The firmware maps both to a recoverable health-manager
+  fault, so a timeout is a local fault and never a protocol-violation frame.
+  The OBC's `on_node_status` handler passes each decoded status to
+  `handle_status`. Time comes from a clock function supplied at init, as for
+  the violation reporter. One task owns the correlator and makes every call;
+  `start` and `poll` call `qset_can_tx_enqueue`, so the TX scheduler's
+  serialization must cover them. If the RX task owns it, drain the RX queue
+  before each poll so an arrived reply is matched before its request times
+  out. It calls no FreeRTOS functions and does not read `QSET_LOCAL_NODE_ID`.
+  Its open assumptions (C1 to C5) are listed at the top of the header.
 - Suppressed protocol violation reports are counted by the transport. The
   violation reporter (`qset_can_violation_reporter.h`) calls
   `qset_can_controller_record_suppressed_violation_report` once for each
@@ -122,6 +141,10 @@ CAN controller → C ISR → C RX queue → C RX task → qset_can_rx_process
                  (validate → decode → error ownership → route → count) → node handlers
                                         report_violation → violation reporter
                                  (bus check → rate limit → encode) → qset_can_tx_enqueue
+                                        on_node_status (OBC) → request correlator
+                       (match node + sequence → accept, or count late/duplicate/unexpected)
+OBC request → qset_can_correlator_start / poll (sequence, retries, final timeout →
+              local communication fault) → qset_can_tx_enqueue
 Rust encoder → qset_can_tx_enqueue → pending frames → qset_can_tx_poll → CAN controller
                                                       (future TX task owner)
 ```
