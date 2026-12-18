@@ -139,10 +139,13 @@ typedef struct {
     uint32_t invalid_frames;
     /* Request correlation results for status responses (nonzero sequence).
      * Only the OBC issues requests in version 1, so these stay zero on other
-     * nodes. Each ignored response is counted in exactly one of them:
-     * late: matches a request already failed after its final timeout;
-     * duplicate: matches a request that already received its response;
-     * unexpected: matches no outstanding, completed, or failed request. */
+     * nodes. Each ignored response is counted in exactly one of them, by
+     * qset_can_correlator.h:
+     * late: matches the node's last request that failed after its final
+     * timeout;
+     * duplicate: matches the node's last request that already received its
+     * response;
+     * unexpected: anything else. */
     uint32_t late_responses;
     uint32_t duplicate_responses;
     uint32_t unexpected_sequences;

@@ -12,6 +12,9 @@ RX_SOURCES := protocol/src/qset_can_rx.c
 TX_SOURCES := protocol/src/qset_can_tx.c
 # The violation reporter does not use QSET_LOCAL_NODE_ID, so it is built once.
 REPORTER_SOURCES := protocol/src/qset_can_violation_reporter.c
+# The request correlator does not use QSET_LOCAL_NODE_ID either; only the OBC
+# links it.
+CORRELATOR_SOURCES := protocol/src/qset_can_correlator.c
 
 # Firmware targets select their node at build time: make node-config NODE=<name>
 # where <name> is one of NODES below (e.g. NODE=ADCS).
@@ -19,7 +22,7 @@ REPORTER_SOURCES := protocol/src/qset_can_violation_reporter.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all check test rust-fmt-check rust-lint rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test fuzz-smoke fuzz-ci clean
+.PHONY: all check test rust-fmt-check rust-lint rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test correlator-test fuzz-smoke fuzz-ci clean
 
 all: $(RUST_STATICLIB)
 
@@ -222,7 +225,20 @@ rx-test: $(RUST_STATICLIB)
 	    ./build/node/$$n/test_can_rx || exit 1; \
 	done
 
-test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test
+# Request correlator tests (run by make test). The correlator itself is built
+# once, but the test also feeds replies through the OBC's real RX path, so it
+# is compiled against the OBC node configuration. It links the health manager
+# to show a final timeout raising a local fault, and the Rust library for the
+# codecs.
+correlator-test: $(RUST_STATICLIB)
+	@$(MAKE) -s node-config NODE=OBC
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iprotocol/include -Ibuild/node/OBC protocol/tests/test_can_correlator.c \
+	    $(CORRELATOR_SOURCES) $(RX_SOURCES) $(TX_SOURCES) $(TRANSPORT_SOURCES) \
+	    protocol/src/qset_health.c $(RUST_STATICLIB) -o build/test_can_correlator
+	./build/test_can_correlator
+
+test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test correlator-test
 
 # Dependencies/toolchains are installed explicitly; these targets never install
 # tools or alter the default Rust toolchain. See docs/FUZZING.md.
