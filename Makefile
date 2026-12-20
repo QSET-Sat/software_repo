@@ -22,7 +22,7 @@ CORRELATOR_SOURCES := protocol/src/qset_can_correlator.c
 NODES := OBC ADCS COMMS PAYLOAD BATT MPPT
 NODE_CONFIG := build/node/$(NODE)/qset_node_config.h
 
-.PHONY: all check test rust-fmt-check rust-lint rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test correlator-test fuzz-smoke fuzz-ci clean
+.PHONY: all check test rust-fmt-check rust-lint rust-test rust-check-no-std c-test transport-test tx-test health-test node-config node-test node-test-reject rx-test violation-test correlator-test sim-test fuzz-smoke fuzz-ci clean
 
 all: $(RUST_STATICLIB)
 
@@ -238,7 +238,28 @@ correlator-test: $(RUST_STATICLIB)
 	    protocol/src/qset_health.c $(RUST_STATICLIB) -o build/test_can_correlator
 	./build/test_can_correlator
 
-test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test correlator-test
+# Multi-node simulation tests (issue 16, run by make test). All six nodes run
+# in one test process. The RX path reads QSET_LOCAL_NODE_ID, so
+# sim_rx_node.c compiles it once per node with its functions renamed (see
+# protocol/tests/sim/sim_node.h); everything else is built once.
+SIM_DIR := protocol/tests/sim
+SIM_RX_OBJECTS := $(foreach n,$(NODES),build/sim/rx_$(n).o)
+sim-test: $(RUST_STATICLIB)
+	@for n in $(NODES); do \
+	    $(MAKE) -s node-config NODE=$$n || exit 1; \
+	done
+	mkdir -p build/sim
+	@for n in $(NODES); do \
+	    $(CC) $(CFLAGS) -c -Iprotocol/include -I$(SIM_DIR) -Ibuild/node/$$n -DSIM_NODE=$$n \
+	        $(SIM_DIR)/sim_rx_node.c -o build/sim/rx_$$n.o || exit 1; \
+	done
+	$(CC) $(CFLAGS) -Iprotocol/include -I$(SIM_DIR) protocol/tests/test_sim_nodes.c \
+	    $(SIM_DIR)/sim_node.c $(SIM_RX_OBJECTS) $(CORRELATOR_SOURCES) $(REPORTER_SOURCES) \
+	    $(TX_SOURCES) $(TRANSPORT_SOURCES) protocol/src/qset_health.c $(RUST_STATICLIB) \
+	    -o build/sim/test_sim_nodes
+	./build/sim/test_sim_nodes
+
+test: rust-test rust-check-no-std c-test transport-test tx-test health-test node-test node-test-reject rx-test violation-test correlator-test sim-test
 
 # Dependencies/toolchains are installed explicitly; these targets never install
 # tools or alter the default Rust toolchain. See docs/FUZZING.md.
